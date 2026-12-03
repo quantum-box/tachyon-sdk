@@ -166,6 +166,8 @@ fn retry_after_secs(headers: &header::HeaderMap) -> Option<u64> {
 /// Shared API client that carries Tachyon auth headers.
 pub struct ApiClient {
     pub client: Client,
+    /// Headers for operations that must not follow redirects or replay.
+    single_attempt_headers: header::HeaderMap,
     pub base_url: String,
     auth_diagnostics: Option<AuthDiagnostics>,
     /// The client's token comes from the workload identity credential mode,
@@ -209,10 +211,12 @@ impl ApiClient {
             platform_id,
             config.bearer_access_token.as_deref(),
         )?;
+        let single_attempt_headers = headers.clone();
         let client = Client::builder().default_headers(headers).build()?;
         let base_url = config.base_path.trim_end_matches('/').to_string();
         Ok(Self {
             client,
+            single_attempt_headers,
             base_url,
             auth_diagnostics,
             workload_identity: crate::workload_identity::manages(
@@ -369,6 +373,36 @@ impl ApiClient {
             .await
             .with_context(|| format!("POST {url}"))?;
         self.json_or_error("POST", path, resp).await
+    }
+
+    /// Send one non-redirecting POST and require HTTP 202.
+    /// An unknown result must be reconciled rather than resubmitted blindly.
+    pub async fn post_accepted_once_no_redirect<B: serde::Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T> {
+        let url = format!("{}{}", self.base_url, path);
+        let single_attempt_client = Client::builder()
+            .default_headers(self.single_attempt_headers.clone())
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()?;
+        let resp = self
+            .authorize(single_attempt_client.post(&url))
+            .await
+            .json(body)
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?;
+        if resp.status() != reqwest::StatusCode::ACCEPTED {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(self.http_error("POST", path, status, &body));
+        }
+        resp.json()
+            .await
+            .with_context(|| format!("parse POST {path}"))
     }
 
     /// POST with no response body expected (returns status text).

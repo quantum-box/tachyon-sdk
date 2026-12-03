@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- `tachyon ops coding-jobs create --agent-session-id` uses a versioned
+  verified-case endpoint without redirects or automatic retries. A server
+  must implement that endpoint; unsupported servers reject the request.
+  The case ID is distinct from the provider's `--resume-session-id`.
+
 ## tachyon-cli-v0.6.103
 
 ### Fixed
