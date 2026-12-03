@@ -165,6 +165,9 @@ pub enum CodingJobsCommand {
         /// Existing session ID to resume or group with this job.
         #[arg(long, visible_alias = "session-id")]
         resume_session_id: Option<String>,
+        /// Owned Agent Session case ID (requires the verified-case-v1 API).
+        #[arg(long)]
+        agent_session_id: Option<String>,
         /// Target worker ID or name.
         #[arg(long)]
         worker_id: Option<String>,
@@ -441,6 +444,12 @@ struct CodingJobCreatedResponse {
     job: CodingJobResponse,
 }
 
+#[derive(Debug, Deserialize)]
+struct VerifiedCaseCreatedResponse {
+    admission_contract: String,
+    job: CodingJobResponse,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 struct CodingJobProvidersResponse {
     providers: Vec<String>,
@@ -485,6 +494,8 @@ struct CodingJobCreateRequest {
     metadata: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     resume_session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_session_id: Option<String>,
     use_worktree: bool,
     auto_merge: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1276,6 +1287,7 @@ async fn run_coding_jobs_create(
     environment: &[String],
     output_profile: Option<&str>,
     resume_session_id: Option<&str>,
+    agent_session_id: Option<&str>,
     worker_id: Option<&str>,
     use_worktree: bool,
     auto_merge: bool,
@@ -1285,6 +1297,9 @@ async fn run_coding_jobs_create(
     wait_interval_seconds: u64,
     json: bool,
 ) -> Result<()> {
+    if agent_session_id.is_some_and(|id| id.trim().is_empty()) {
+        anyhow::bail!("--agent-session-id must not be empty");
+    }
     let prompt = read_prompt(prompt)?;
     let cwd = resolve_coding_job_cwd(config_flag, cwd, repo, cloud_app)?;
     let context_paths = if context_paths.is_empty() {
@@ -1304,12 +1319,28 @@ async fn run_coding_jobs_create(
         environment: parse_environment(environment)?,
         metadata: build_coding_job_metadata(provider, cwd.as_deref(), codex_mode)?,
         resume_session_id: resume_session_id.map(ToString::to_string),
+        agent_session_id: agent_session_id.map(ToString::to_string),
         use_worktree,
         auto_merge,
         worker_id,
     };
 
-    let created: CodingJobCreatedResponse = api.post("/v1/agent/coding-jobs", &request).await?;
+    let created: CodingJobCreatedResponse = if agent_session_id.is_some() {
+        // This versioned route is an atomic capability boundary: old servers
+        // must fail rather than ignore the case ID on the legacy route.
+        let response: VerifiedCaseCreatedResponse = api
+            .post_accepted_once_no_redirect("/v1/agent/coding-jobs/verified-case-v1", &request)
+            .await
+            .context("Case submission was not confirmed; check server state before retrying")?;
+        if response.admission_contract != "verified-case-v1" {
+            anyhow::bail!(
+                "Server returned an unrecognized case admission contract; check server state before retrying"
+            );
+        }
+        CodingJobCreatedResponse { job: response.job }
+    } else {
+        api.post("/v1/agent/coding-jobs", &request).await?
+    };
     if !wait {
         if json {
             return print_json(&created);
@@ -2242,6 +2273,7 @@ pub async fn run(
                 environment,
                 output_profile,
                 resume_session_id,
+                agent_session_id,
                 worker_id,
                 use_worktree,
                 auto_merge,
@@ -2263,6 +2295,7 @@ pub async fn run(
                     environment,
                     output_profile.as_deref(),
                     resume_session_id.as_deref(),
+                    agent_session_id.as_deref(),
                     worker_id.as_deref(),
                     *use_worktree,
                     *auto_merge,
