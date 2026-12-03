@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## tachyon-cli-v0.6.104
+
+### Added
+
+- `tachyon tts synthesize` supports ElevenLabs voice IDs and MP3, WAV, and OGG
+  output. `tachyon tts voices list` lists tenant voices with pagination.
+  `tachyon tts voices clone` accepts multiple recordings and returns the new
+  voice ID and its verification status.
+
 ## tachyon-cli-v0.6.103
 
 ### Fixed

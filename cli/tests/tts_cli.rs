@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::Command;
@@ -26,18 +26,43 @@ fn isolated_command(home: &Path) -> Command {
 }
 
 fn start_server(body: String) -> (String, mpsc::Receiver<String>, thread::JoinHandle<()>) {
+    start_server_with_status("200 OK", body)
+}
+
+fn start_server_with_status(
+    status: &'static str,
+    body: String,
+) -> (String, mpsc::Receiver<String>, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let (tx, rx) = mpsc::channel();
     let handle = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        let mut buf = [0_u8; 16384];
-        let n = stream.read(&mut buf).unwrap();
-        tx.send(String::from_utf8_lossy(&buf[..n]).to_string())
-            .unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut headers = String::new();
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            headers.push_str(&line);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let content_length = headers
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .map_or(0, |(_, value)| value.trim().parse().unwrap());
+        let mut request_body = vec![0; content_length];
+        reader.read_exact(&mut request_body).unwrap();
+        tx.send(format!(
+            "{headers}{}",
+            String::from_utf8_lossy(&request_body)
+        ))
+        .unwrap();
 
         let response = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
             body.len(),
             body
         );
@@ -82,6 +107,12 @@ fn tts_models_and_synthesize_help_list_the_supported_catalog() {
         "gemini-3.1-flash-tts-preview",
         "gemini-2.5-flash-preview-tts",
         "gemini-2.5-pro-preview-tts",
+        "eleven_v4",
+        "eleven_v4_turbo",
+        "eleven_v3",
+        "eleven_multilingual_v2",
+        "eleven_flash_v2_5",
+        "eleven_flash_v2",
     ] {
         assert!(models.contains(model), "missing {model} in:\n{models}");
     }
@@ -101,6 +132,12 @@ fn tts_models_and_synthesize_help_list_the_supported_catalog() {
         "gemini-3.1-flash-tts-preview",
         "gemini-2.5-flash-preview-tts",
         "gemini-2.5-pro-preview-tts",
+        "eleven_v4",
+        "eleven_v4_turbo",
+        "eleven_v3",
+        "eleven_multilingual_v2",
+        "eleven_flash_v2_5",
+        "eleven_flash_v2",
     ] {
         assert!(help.contains(model), "missing {model} in:\n{help}");
     }
@@ -165,6 +202,163 @@ fn tts_synthesize_selects_gemini_3_8_models_and_writes_wav() {
         assert_eq!(body["format"], "wav");
         assert_eq!(std::fs::read(tmp.path().join("out.wav")).unwrap(), wav);
     }
+}
+
+#[test]
+fn elevenlabs_synthesis_sends_voice_id_and_saves_the_requested_format() {
+    for (options, format, mime) in [
+        (&[][..], "mp3", "audio/mpeg"),
+        (&["--format", "ogg"][..], "ogg", "audio/ogg"),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let model = "eleven_v4";
+        let audio = b"mock audio";
+        let (api_url, rx, handle) = start_server(speech_response_for_model(audio, mime, model));
+        let output = isolated_command(tmp.path())
+            .env("TACHYON_API_URL", api_url)
+            .args([
+                "tts",
+                "synthesize",
+                "--model",
+                model,
+                "--voice",
+                "voice_123",
+                "--text",
+                "こんにちは",
+                "--json",
+            ])
+            .args(options)
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        handle.join().unwrap();
+        let request = rx.recv().unwrap();
+        let body = request_json_body(&request);
+        assert_eq!(body["voice"], "voice_123");
+        assert_eq!(body["model"], model);
+        assert_eq!(body["format"], format);
+        let filename = format!("speech.{format}");
+        assert_eq!(std::fs::read(tmp.path().join(&filename)).unwrap(), audio);
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["path"], filename);
+        assert_eq!(result["wrapped_pcm"], false);
+    }
+}
+
+#[test]
+fn elevenlabs_synthesis_requires_a_voice_id() {
+    let tmp = TempDir::new().unwrap();
+    let output = isolated_command(tmp.path())
+        .args([
+            "tts",
+            "synthesize",
+            "--model",
+            "eleven_v3",
+            "--text",
+            "hello",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("requires --voice <VOICE_ID>"));
+}
+
+#[test]
+fn voices_list_sends_the_cursor_and_returns_tenant_voice_ids() {
+    let tmp = TempDir::new().unwrap();
+    let expected = serde_json::json!({
+        "voices": [
+            {"voice_id": "voice_123", "name": "Narrator", "category": "cloned", "preview_url": null}
+        ],
+        "has_more": true,
+        "next_page_token": "page3"
+    });
+    let (api_url, rx, handle) = start_server(expected.to_string());
+    let output = isolated_command(tmp.path())
+        .env("TACHYON_API_URL", api_url)
+        .args([
+            "tts",
+            "voices",
+            "list",
+            "--next-page-token",
+            "page+&",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    handle.join().unwrap();
+    let request = rx.recv().unwrap();
+    assert!(
+        request.starts_with("GET /v1/ai/audio/voices?next_page_token=page%2B%26 "),
+        "{request}"
+    );
+    assert!(request.contains("authorization: Bearer test-token"));
+    assert!(request.contains("x-operator-id: tn_test1234567890"));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result, expected);
+}
+
+#[test]
+fn voices_clone_uploads_repeated_samples_and_returns_verification_status() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("recording.mp3"), b"first sample").unwrap();
+    std::fs::write(tmp.path().join("recording.wav"), b"second sample").unwrap();
+    let expected = serde_json::json!({"voice_id": "voice_123", "requires_verification": true});
+    let (api_url, rx, handle) = start_server_with_status("201 Created", expected.to_string());
+    let output = isolated_command(tmp.path())
+        .env("TACHYON_API_URL", api_url)
+        .args([
+            "tts",
+            "voices",
+            "clone",
+            "--name",
+            "ナレーター",
+            "--sample",
+            "recording.mp3",
+            "--sample",
+            "recording.wav",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    handle.join().unwrap();
+    let request = rx.recv().unwrap();
+    assert!(
+        request.starts_with("POST /v1/ai/audio/voices/clone "),
+        "{request}"
+    );
+    assert!(request.contains("authorization: Bearer test-token"));
+    assert!(request.contains("x-operator-id: tn_test1234567890"));
+    assert!(request.contains("content-type: multipart/form-data; boundary="));
+    assert!(request.contains("name=\"name\"\r\n\r\nナレーター"));
+    assert_eq!(request.matches("name=\"samples\"").count(), 2);
+    for value in [
+        "recording.mp3",
+        "recording.wav",
+        "first sample",
+        "second sample",
+    ] {
+        assert!(request.contains(value), "{request}");
+    }
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result, expected);
 }
 
 #[test]

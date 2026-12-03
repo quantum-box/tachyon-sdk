@@ -1,37 +1,36 @@
 //! `tachyon tts` subcommand — AI text-to-speech.
 //!
-//! Usage:
-//!   tachyon tts synthesize --text "..." [--voice Kore] [--output speech.wav]
-//!   tachyon tts models
-//!
 //! The API returns audio as base64. Gemini 3.8 TTS returns WAV for unary
 //! requests. Older models or API versions may return raw PCM
 //! (`audio/L16;codec=pcm;rate=24000`); this command wraps such payloads in a
 //! WAV header locally so the saved file is always playable.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use base64::Engine as _;
 use clap::{builder::PossibleValuesParser, Args, Subcommand};
+use reqwest::multipart::{Form, Part};
 use serde::{Deserialize, Serialize};
 use tachyon_sdk::apis::configuration::Configuration;
+use tokio::io::AsyncReadExt;
 
 use crate::client::ApiClient;
 
-/// Default audio format requested from the API.
-pub const DEFAULT_FORMAT: &str = "wav";
 /// Default TTS model.
 pub const DEFAULT_MODEL: &str = "gemini-2.5-flash-preview-tts";
 /// Sample rate assumed for raw PCM responses that omit `rate=`.
 const DEFAULT_PCM_SAMPLE_RATE: u32 = 24_000;
+const VOICES_PATH: &str = "/v1/ai/audio/voices";
+const VOICE_CLONE_PATH: &str = "/v1/ai/audio/voices/clone";
+const MAX_VOICE_UPLOAD_BYTES: u64 = 5 * 1024 * 1024;
 
 struct TtsModel {
     id: &'static str,
     description: &'static str,
 }
 
-const TTS_MODELS: &[TtsModel] = &[
+const GEMINI_MODELS: &[TtsModel] = &[
     TtsModel {
         id: "gemini-3.8-flash-tts",
         description: "Google Gemini 3.8 Flash TTS (flagship)",
@@ -54,8 +53,40 @@ const TTS_MODELS: &[TtsModel] = &[
     },
 ];
 
+const ELEVENLABS_MODELS: &[TtsModel] = &[
+    TtsModel {
+        id: "eleven_v4",
+        description: "ElevenLabs Eleven v4",
+    },
+    TtsModel {
+        id: "eleven_v4_turbo",
+        description: "ElevenLabs Eleven v4 Turbo",
+    },
+    TtsModel {
+        id: "eleven_v3",
+        description: "ElevenLabs Eleven v3",
+    },
+    TtsModel {
+        id: "eleven_multilingual_v2",
+        description: "ElevenLabs Multilingual v2",
+    },
+    TtsModel {
+        id: "eleven_flash_v2_5",
+        description: "ElevenLabs Flash v2.5",
+    },
+    TtsModel {
+        id: "eleven_flash_v2",
+        description: "ElevenLabs Flash v2",
+    },
+];
+
 fn tts_model_value_parser() -> PossibleValuesParser {
-    PossibleValuesParser::new(TTS_MODELS.iter().map(|model| model.id))
+    PossibleValuesParser::new(
+        GEMINI_MODELS
+            .iter()
+            .chain(ELEVENLABS_MODELS)
+            .map(|model| model.id),
+    )
 }
 
 #[derive(Debug, Clone, Args)]
@@ -81,14 +112,14 @@ pub enum TtsCommand {
         )]
         model: String,
 
-        /// Voice name (e.g., Aoede, Charon, Fenrir, Kore, Puck,
-        /// Zephyr). Run `tachyon tts models` for the full list.
+        /// Gemini voice name or ElevenLabs voice ID (required for ElevenLabs).
+        /// Run `tachyon tts voices list` for ElevenLabs voice IDs.
         #[arg(long, short = 'v')]
         voice: Option<String>,
 
-        /// Audio format to request. Gemini TTS models only produce wav.
-        #[arg(long, short = 'f', default_value = DEFAULT_FORMAT)]
-        format: String,
+        /// Audio format. Gemini uses wav. ElevenLabs supports mp3 (default), wav, or ogg.
+        #[arg(long, short = 'f')]
+        format: Option<String>,
 
         /// Save audio to this local file path. Defaults to
         /// `speech.<ext>` in the current directory, where <ext> follows
@@ -101,8 +132,43 @@ pub enum TtsCommand {
         json: bool,
     },
 
-    /// List available TTS models and voices
+    /// List supported TTS models and Gemini voices
     Models,
+
+    /// Manage voices in the tenant's ElevenLabs workspace
+    Voices {
+        #[command(subcommand)]
+        command: VoiceCommand,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum VoiceCommand {
+    /// List ElevenLabs voices and their IDs
+    List {
+        /// Cursor returned by the previous page
+        #[arg(long)]
+        next_page_token: Option<String>,
+
+        /// Print the result as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Create an Instant Voice Clone from audio recordings
+    Clone {
+        /// Display name for the cloned voice
+        #[arg(long)]
+        name: String,
+
+        /// Path to a recording you have permission to use. Repeat for multiple files.
+        #[arg(long, required = true)]
+        sample: Vec<PathBuf>,
+
+        /// Print the result as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -134,6 +200,27 @@ struct SynthesizeSpeechOutput {
     wrapped_pcm: bool,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+struct VoiceSummary {
+    voice_id: String,
+    name: String,
+    category: Option<String>,
+    preview_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct VoicePage {
+    voices: Vec<VoiceSummary>,
+    has_more: bool,
+    next_page_token: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct ClonedVoice {
+    voice_id: String,
+    requires_verification: bool,
+}
+
 pub async fn run(args: &TtsArgs, config: &Configuration, tenant_id: &str) -> Result<()> {
     match &args.command {
         TtsCommand::Synthesize {
@@ -150,13 +237,28 @@ pub async fn run(args: &TtsArgs, config: &Configuration, tenant_id: &str) -> Res
                 text,
                 model,
                 voice.as_deref(),
-                format,
+                format.as_deref(),
                 output.as_deref(),
                 *json,
             )
             .await
         }
-        TtsCommand::Models => list_models(config, tenant_id).await,
+        TtsCommand::Models => {
+            list_models();
+            Ok(())
+        }
+        TtsCommand::Voices { command } => {
+            let api = ApiClient::new(config, tenant_id)?;
+            match command {
+                VoiceCommand::List {
+                    next_page_token,
+                    json,
+                } => list_voices(&api, next_page_token.as_deref(), *json).await,
+                VoiceCommand::Clone { name, sample, json } => {
+                    clone_voice(&api, name, sample, *json).await
+                }
+            }
+        }
     }
 }
 
@@ -167,10 +269,16 @@ async fn synthesize(
     text: &str,
     model: &str,
     voice: Option<&str>,
-    format: &str,
+    format: Option<&str>,
     output: Option<&str>,
     json: bool,
 ) -> Result<()> {
+    let elevenlabs = ELEVENLABS_MODELS.iter().any(|entry| entry.id == model);
+    ensure!(
+        !elevenlabs || voice.is_some_and(|id| !id.trim().is_empty()),
+        "ElevenLabs requires --voice <VOICE_ID>. Run `tachyon tts voices list` to find an ID."
+    );
+    let format = format.unwrap_or(if elevenlabs { "mp3" } else { "wav" });
     let api = ApiClient::new(config, tenant_id)?;
 
     if !json {
@@ -321,10 +429,10 @@ pub fn extension_for_mime(mime_type: &str) -> &'static str {
     }
 }
 
-async fn list_models(_config: &Configuration, _tenant_id: &str) -> Result<()> {
-    println!("Available TTS models (output: wav, 16-bit PCM 24 kHz mono):");
+fn list_models() {
+    println!("Gemini TTS models (WAV):");
     println!();
-    for model in TTS_MODELS {
+    for model in GEMINI_MODELS {
         let default_marker = if model.id == DEFAULT_MODEL {
             " (default)"
         } else {
@@ -333,7 +441,7 @@ async fn list_models(_config: &Configuration, _tenant_id: &str) -> Result<()> {
         println!("  {:36} {}{}", model.id, model.description, default_marker);
     }
     println!();
-    println!("Available voices (all models):");
+    println!("Gemini voices:");
     let voices = [
         "Zephyr",
         "Puck",
@@ -368,6 +476,89 @@ async fn list_models(_config: &Configuration, _tenant_id: &str) -> Result<()> {
     ];
     for voice in &voices {
         println!("  {voice}");
+    }
+    println!();
+    println!("ElevenLabs TTS models (MP3, WAV, OGG):");
+    for model in ELEVENLABS_MODELS {
+        println!("  {:36} {}", model.id, model.description);
+    }
+    println!("Use `tachyon tts voices list` to find ElevenLabs voice IDs.");
+}
+
+async fn list_voices(api: &ApiClient, next_page_token: Option<&str>, json: bool) -> Result<()> {
+    let page: VoicePage = match next_page_token {
+        Some(token) => {
+            api.get_query(VOICES_PATH, &[("next_page_token", token)])
+                .await?
+        }
+        None => api.get(VOICES_PATH).await?,
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&page)?);
+        return Ok(());
+    }
+
+    if page.voices.is_empty() {
+        println!("No ElevenLabs voices on this page.");
+    } else {
+        println!("VOICE ID\tNAME\tCATEGORY");
+        for voice in page.voices {
+            println!(
+                "{}\t{}\t{}",
+                voice.voice_id,
+                voice.name,
+                voice.category.as_deref().unwrap_or("")
+            );
+        }
+    }
+    if let Some(token) = page.next_page_token {
+        println!("Next page token: {token}");
+    }
+    Ok(())
+}
+
+async fn clone_voice(api: &ApiClient, name: &str, samples: &[PathBuf], json: bool) -> Result<()> {
+    let mut form = Form::new().text("name", name.to_owned());
+    let mut remaining = MAX_VOICE_UPLOAD_BYTES;
+    for path in samples {
+        let filename = path
+            .file_name()
+            .with_context(|| format!("Missing filename for {}", path.display()))?
+            .to_string_lossy()
+            .into_owned();
+        let mut bytes = Vec::new();
+        tokio::fs::File::open(path)
+            .await
+            .with_context(|| format!("Open voice sample {}", path.display()))?
+            .take(remaining + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .with_context(|| format!("Read voice sample {}", path.display()))?;
+        ensure!(
+            !bytes.is_empty(),
+            "Voice sample {} is empty",
+            path.display()
+        );
+        ensure!(
+            bytes.len() as u64 <= remaining,
+            "Voice samples exceed the 5 MiB upload limit"
+        );
+        remaining -= bytes.len() as u64;
+        let mime_type = mime_guess::from_path(path).first_or_octet_stream();
+        let part = Part::bytes(bytes)
+            .file_name(filename)
+            .mime_str(mime_type.as_ref())?;
+        form = form.part("samples", part);
+    }
+
+    let voice: ClonedVoice = api.post_multipart_once(VOICE_CLONE_PATH, form).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&voice)?);
+    } else {
+        println!("Voice ID: {}", voice.voice_id);
+        if voice.requires_verification {
+            println!("Complete voice verification in ElevenLabs before synthesizing speech.");
+        }
     }
     Ok(())
 }

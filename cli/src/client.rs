@@ -371,6 +371,23 @@ impl ApiClient {
         self.json_or_error("POST", path, resp).await
     }
 
+    /// POST a non-idempotent multipart upload without replaying it.
+    pub async fn post_multipart_once<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        form: reqwest::multipart::Form,
+    ) -> Result<T> {
+        let url = format!("{}{}", self.base_url, path);
+        let resp = self
+            .authorize(self.client.post(&url))
+            .await
+            .multipart(form)
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?;
+        self.json_or_error("POST", path, resp).await
+    }
+
     /// POST with no response body expected (returns status text).
     pub async fn post_no_body(&self, path: &str) -> Result<String> {
         let url = format!("{}{}", self.base_url, path);
