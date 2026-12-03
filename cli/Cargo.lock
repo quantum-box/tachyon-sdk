@@ -2359,7 +2359,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon"
-version = "0.6.103"
+version = "0.6.104"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2372,6 +2372,7 @@ dependencies = [
  "futures-util",
  "http",
  "libc",
+ "mime_guess",
  "rand 0.8.5",
  "regex",
  "reqwest 0.12.28",

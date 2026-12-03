@@ -331,6 +331,26 @@ cancelled, and timed-out builds return non-zero so automation can stop early.
 > container. Phase 1 requires `--mock <path>`; the live build-config endpoint
 > (PLT-913) lands in Phase 2.
 
+### ElevenLabs speech and voices
+
+`tachyon tts models` lists supported Gemini and ElevenLabs models. Select an
+ElevenLabs model and pass a voice ID with `--voice`.
+
+```sh
+tachyon tts voices list --tenant-id "$TENANT_ID" --json
+tachyon tts voices clone --tenant-id "$TENANT_ID" --name Narrator \
+  --sample recording.mp3 --sample recording-2.wav --json
+tachyon tts synthesize --tenant-id "$TENANT_ID" --model eleven_v4 \
+  --voice "$VOICE_ID" --text "こんにちは" --output speech.mp3
+```
+
+For voice listing and cloning, configure your tenant's ElevenLabs
+`voice_api_key` in [ProjectConfig](https://github.com/quantum-box/tachyon-apps/blob/main/docs/src/tachyon-apps/providers/llm-provider-iac-config.md#elevenlabs-%E3%81%AE%E9%9F%B3%E5%A3%B0%E3%82%AF%E3%83%AD%E3%83%BC%E3%83%B3)
+and grant the caller the relevant `llms:ListVoices` or `llms:CloneVoice` policy.
+Pass `--next-page-token` to continue listing. Cloning returns a `voice_id` and
+`requires_verification`. Complete verification in ElevenLabs if required.
+ElevenLabs synthesis defaults to MP3 and also accepts `--format wav` or `--format ogg`.
+
 ### Service accounts and API keys
 
 Set up a service account for automation (for example an IaC apply job) in the
