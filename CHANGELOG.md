@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## tachyon-cli-v0.6.104
+
+### Fixed
+
+- `tachyon reconcile` and `tachyon compute apps apply` accept
+  `valueFrom.computeDeploymentRef` (`{ appName, field }`) on an env var. It is
+  stored as `$compute_deployment_ref:<app>:<field>` for the server to resolve
+  at build time, the same value the IaC manifest apply writes; a literal
+  `value` beside it is ignored, as there. Before, the whole CloudApps document
+  failed with "credential env var ... must use valueFrom".
+- `tachyon reconcile --app <name>` / `tachyon manifest apply --app <name>`
+  skip a CloudApps document that does not contain the app, and fail only when
+  no document contains it. Before, a file with two CloudApps documents always
+  failed with "no app entry matched" for the other one.
+
 ## tachyon-cli-v0.6.103
 
 ### Fixed

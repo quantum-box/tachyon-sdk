@@ -1969,6 +1969,26 @@ pub(crate) fn plan_env_vars(entry: &Value, environment: &str) -> Result<EnvPlan>
             let env_type = env.get("type").and_then(Value::as_str).unwrap_or("plain");
             let value = env.get("value").and_then(Value::as_str);
             let value_from = env.get("valueFrom");
+            // A deployment reference is a plain value the server resolves at
+            // build time (preview builds get the preview URL). It is stored in
+            // the same `$compute_deployment_ref:<app>:<field>` form the IaC
+            // apply writes, and like there the reference wins over a literal.
+            if env_type != "credential" {
+                if let Some(reference) = value_from
+                    .map(compute_deployment_ref)
+                    .transpose()?
+                    .flatten()
+                {
+                    plan.plain.push(SetEnvVarEntry {
+                        key: key.to_string(),
+                        value: reference,
+                        target: Some(target),
+                        branch: None,
+                        is_secret: Some(false),
+                    });
+                    continue;
+                }
+            }
             if env_type == "credential" || value_from.is_some() {
                 if value.is_some() {
                     return Err(anyhow!("credential env var {key} must use valueFrom; literal values are not allowed"));
@@ -2205,6 +2225,25 @@ fn server_managed_credential_source(value_from: &Value) -> Option<ServerManagedC
         return Some(ServerManagedCredentialSource::Storage);
     }
     None
+}
+
+fn compute_deployment_ref(value_from: &Value) -> Result<Option<String>> {
+    let Some(reference) = value_from.get("computeDeploymentRef") else {
+        return Ok(None);
+    };
+    let required = |name: &str| {
+        reference
+            .get(name)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| anyhow!("valueFrom.computeDeploymentRef.{name} is required"))
+    };
+    Ok(Some(format!(
+        "$compute_deployment_ref:{}:{}",
+        required("appName")?,
+        required("field")?
+    )))
 }
 
 fn internal_service_ref(value_from: &Value) -> Result<Option<(String, Option<String>)>> {
@@ -3976,6 +4015,53 @@ spec:
         };
 
         validate_build_runner_backend_availability(&plans, &availability).unwrap();
+    }
+
+    #[test]
+    fn plan_env_vars_stores_compute_deployment_refs_as_server_resolved_plain_values() {
+        let entry = json!({
+            "name": "fieldv2",
+            "envVars": [
+                {
+                    "name": "VITE_FIELD_API_BASE_URL",
+                    "value": "https://ignored.example",
+                    "valueFrom": {
+                        "computeDeploymentRef": {
+                            "appName": "tachyon-field-api",
+                            "field": "publicUrl"
+                        }
+                    }
+                }
+            ]
+        });
+
+        let plan = plan_env_vars(&entry, "production").unwrap();
+
+        assert_eq!(plan.plain.len(), 1);
+        assert_eq!(plan.plain[0].key, "VITE_FIELD_API_BASE_URL");
+        assert_eq!(
+            plan.plain[0].value,
+            "$compute_deployment_ref:tachyon-field-api:publicUrl"
+        );
+        assert_eq!(plan.plain[0].is_secret, Some(false));
+        assert!(plan.secret_refs.is_empty());
+        assert!(plan.internal_service_refs.is_empty());
+    }
+
+    #[test]
+    fn plan_env_vars_rejects_incomplete_compute_deployment_refs() {
+        let entry = json!({
+            "name": "fieldv2",
+            "envVars": [
+                {
+                    "name": "VITE_FIELD_API_BASE_URL",
+                    "valueFrom": { "computeDeploymentRef": { "appName": "tachyon-field-api" } }
+                }
+            ]
+        });
+
+        let error = plan_env_vars(&entry, "production").unwrap_err().to_string();
+        assert!(error.contains("computeDeploymentRef.field"), "{error}");
     }
 
     #[test]

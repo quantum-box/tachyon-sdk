@@ -26,6 +26,10 @@ pub(crate) async fn run(
 
     let api = ApiClient::new(config, tenant_id)?;
     let mut errors = ManifestApplyErrors::default();
+    // `--app` picks one app out of every CloudApps document; a document that
+    // does not contain it is skipped, and only finding it nowhere is an error.
+    let mut cloud_apps_documents = 0usize;
+    let mut selected_app_found = false;
 
     for source in &sources {
         match source.kind {
@@ -69,6 +73,13 @@ pub(crate) async fn run(
                         continue;
                     }
                 };
+                cloud_apps_documents += 1;
+                if let Some(app) = args.app.as_deref() {
+                    if !cloud_apps_document_contains_app(&manifest, app) {
+                        continue;
+                    }
+                    selected_app_found = true;
+                }
                 if let Err(error) =
                     validate_cloud_apps_manifest(&manifest, args.app.as_deref(), &args.environment)
                 {
@@ -112,6 +123,12 @@ pub(crate) async fn run(
                     source.detail
                 );
             }
+        }
+    }
+
+    if let Some(app) = args.app.as_deref() {
+        if cloud_apps_documents > 0 && !selected_app_found {
+            errors.record(format!("no Cloud Apps manifest contains app {app}"));
         }
     }
 
@@ -274,6 +291,17 @@ fn auth_apply_has_errors(result: &auth_manifest::ApplyResult) -> bool {
             .any(|policy| matches!(policy.outcome, ApplyOutcome::Error(_)))
 }
 
+fn cloud_apps_document_contains_app(manifest: &serde_json::Value, app: &str) -> bool {
+    manifest
+        .get("spec")
+        .and_then(|spec| spec.get("apps"))
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|apps| {
+            apps.iter()
+                .any(|entry| entry.get("name").and_then(serde_json::Value::as_str) == Some(app))
+        })
+}
+
 fn validate_cloud_apps_manifest(
     manifest: &serde_json::Value,
     app: Option<&str>,
@@ -301,6 +329,14 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn cloud_apps_document_contains_app_matches_by_exact_name() {
+        let manifest = json!({ "spec": { "apps": [ { "name": "fieldv2" } ] } });
+        assert!(cloud_apps_document_contains_app(&manifest, "fieldv2"));
+        assert!(!cloud_apps_document_contains_app(&manifest, "tachyonfield"));
+        assert!(!cloud_apps_document_contains_app(&json!({}), "fieldv2"));
+    }
 
     #[test]
     fn validates_resolved_environment_overlay_before_base_entry() {
