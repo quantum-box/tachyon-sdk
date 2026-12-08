@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## tachyon-cli-v0.6.105
+
+### Added
+
+- `tachyon skills install` now bundles the skills that were published from
+  `quantum-box/tachyon-skills`: `tachyon-cli`, `tachyon-storage`,
+  `tachyon-linear`, `tachyon-sentry`, `tachyon-slack-notify`, and
+  `incident-report`, alongside `tachyon-cloud`. `tachyon skills list` shows
+  all seven, and installing after `tachyon self-update` keeps them in step
+  with the CLI. The `tachyon-browser` skill was not carried over.
+
+### Removed
+
+- The repository-local `.claude/skills/tachyon-cli` copy; the bundled
+  `tachyon-cli` skill replaces it.
+
 ## tachyon-cli-v0.6.104
 
 ### Fixed
