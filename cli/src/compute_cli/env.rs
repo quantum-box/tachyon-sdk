@@ -22,7 +22,7 @@ pub enum EnvCommand {
         /// App ID or name (alternative to positional app_id)
         #[arg(long)]
         app: Option<String>,
-        /// Register this key as a Cloudflare Pages secret
+        /// Store an app environment secret in Tachyon and reference it from the manifest
         #[arg(long)]
         secret: Option<String>,
         /// Secret value (non-interactive). Use `-` to read from stdin.
