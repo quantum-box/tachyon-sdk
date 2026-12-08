@@ -177,7 +177,7 @@ mod tests {
         {
             bail!("producer commit is not a lowercase 40-character SHA");
         }
-        if provenance.openapi_path != "apps/tachyon/src/gen/openapi/tachyon-api.openapi.json" {
+        if provenance.openapi_path != "contracts/openapi/tachyon-api.openapi.json" {
             bail!(
                 "vendored source is not the authoritative OpenAPI: {}",
                 provenance.openapi_path
