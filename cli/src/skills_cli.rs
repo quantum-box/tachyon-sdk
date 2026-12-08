@@ -87,29 +87,71 @@ struct BundledSkill {
     files: &'static [SkillAsset],
 }
 
-const TACHYON_CLOUD_FILES: &[SkillAsset] = &[
-    SkillAsset {
-        path: "SKILL.md",
-        contents: include_str!("../../.agents/skills/tachyon-cloud/SKILL.md"),
+macro_rules! skill_files {
+    ($skill:literal: $($path:literal),+ $(,)?) => {
+        &[$(SkillAsset {
+            path: $path,
+            contents: include_str!(concat!("../../.agents/skills/", $skill, "/", $path)),
+        }),+]
+    };
+}
+
+const BUNDLED_SKILLS: &[BundledSkill] = &[
+    BundledSkill {
+        name: "tachyon-cloud",
+        aliases: &["cloud-app-deploy"],
+        description: "Operate Tachyon Cloud Apps with tachyon compute, tachyon.yml, env vars, build logs, deployments, and feedback reports",
+        files: skill_files!("tachyon-cloud":
+            "SKILL.md",
+            "agents/openai.yaml",
+            "references/cloud-app-operations.md",
+        ),
     },
-    SkillAsset {
-        path: "agents/openai.yaml",
-        contents: include_str!("../../.agents/skills/tachyon-cloud/agents/openai.yaml"),
+    BundledSkill {
+        name: "tachyon-cli",
+        aliases: &[],
+        description: "Set up Tachyon CLI auth profiles and inspect Cloud Apps, builds, build and runtime logs, and live build status",
+        files: skill_files!("tachyon-cli": "SKILL.md", "agents/openai.yaml"),
     },
-    SkillAsset {
-        path: "references/cloud-app-operations.md",
-        contents: include_str!(
-            "../../.agents/skills/tachyon-cloud/references/cloud-app-operations.md"
+    BundledSkill {
+        name: "tachyon-storage",
+        aliases: &[],
+        description: "Integrate Tachyon Storage uploads, reads, and deletion into Cloud Apps and diagnose storage failures",
+        files: skill_files!("tachyon-storage":
+            "SKILL.md",
+            "agents/openai.yaml",
+            "references/api-integration.md",
+        ),
+    },
+    BundledSkill {
+        name: "tachyon-linear",
+        aliases: &[],
+        description: "Manage Linear issues through Tachyon's project-management integration",
+        files: skill_files!("tachyon-linear": "SKILL.md", "agents/openai.yaml"),
+    },
+    BundledSkill {
+        name: "tachyon-sentry",
+        aliases: &[],
+        description: "Inspect and manage Sentry issues through Tachyon's tenant-scoped operations API",
+        files: skill_files!("tachyon-sentry": "SKILL.md", "agents/openai.yaml"),
+    },
+    BundledSkill {
+        name: "tachyon-slack-notify",
+        aliases: &[],
+        description: "Verify and send Slack notifications through the Tachyon CLI and answer thread replies",
+        files: skill_files!("tachyon-slack-notify": "SKILL.md", "agents/openai.yaml"),
+    },
+    BundledSkill {
+        name: "incident-report",
+        aliases: &[],
+        description: "Write incident and vulnerability reports: plain-language explanation first, technical evidence last",
+        files: skill_files!("incident-report":
+            "SKILL.md",
+            "agents/openai.yaml",
+            "references/report-template.md",
         ),
     },
 ];
-
-const BUNDLED_SKILLS: &[BundledSkill] = &[BundledSkill {
-    name: "tachyon-cloud",
-    aliases: &["cloud-app-deploy"],
-    description: "Operate Tachyon Cloud Apps with tachyon compute, tachyon.yml, env vars, build logs, deployments, and feedback reports",
-    files: TACHYON_CLOUD_FILES,
-}];
 
 pub fn run(args: &SkillsArgs) -> Result<()> {
     match &args.command {
@@ -357,6 +399,45 @@ mod tests {
         let selected = select_skills(Some("cloud-app-deploy")).unwrap();
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].name, "tachyon-cloud");
+    }
+
+    #[test]
+    fn bundles_every_skill_file_in_the_source_tree() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.agents/skills");
+        let mut on_disk = Vec::new();
+        for entry in fs::read_dir(&root).unwrap() {
+            let dir = entry.unwrap().path();
+            if dir.is_dir() {
+                collect_files(&dir, &dir, &mut on_disk);
+            }
+        }
+        on_disk.sort();
+
+        let mut bundled = BUNDLED_SKILLS
+            .iter()
+            .flat_map(|skill| {
+                skill
+                    .files
+                    .iter()
+                    .map(move |asset| format!("{}/{}", skill.name, asset.path))
+            })
+            .collect::<Vec<_>>();
+        bundled.sort();
+
+        assert_eq!(bundled, on_disk);
+    }
+
+    fn collect_files(skill_dir: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                collect_files(skill_dir, &path, out);
+            } else {
+                let name = skill_dir.file_name().unwrap().to_str().unwrap();
+                let rel = path.strip_prefix(skill_dir).unwrap().to_str().unwrap();
+                out.push(format!("{name}/{rel}"));
+            }
+        }
     }
 
     #[test]

@@ -546,6 +546,14 @@ Pre-built skill definitions for AI agents are in the `skills/` and
 |-------|------|-------------|
 | image-gen | [`skills/image-gen.json`](skills/image-gen.json) | Generate AI images via `tachyon image generate` |
 | tachyon-cloud | [`.agents/skills/tachyon-cloud/`](.agents/skills/tachyon-cloud/) | Operate Tachyon Cloud Apps with `tachyon compute`, `tachyon.yml`, env vars, build logs, deployments, and user feedback reports |
+| tachyon-cli | [`.agents/skills/tachyon-cli/`](.agents/skills/tachyon-cli/) | Set up auth profiles and inspect Cloud Apps, builds, build and runtime logs, and live build status |
+| tachyon-storage | [`.agents/skills/tachyon-storage/`](.agents/skills/tachyon-storage/) | Integrate Tachyon Storage uploads, reads, and deletion; diagnose storage failures |
+| tachyon-linear | [`.agents/skills/tachyon-linear/`](.agents/skills/tachyon-linear/) | Manage Linear issues through Tachyon's project-management integration |
+| tachyon-sentry | [`.agents/skills/tachyon-sentry/`](.agents/skills/tachyon-sentry/) | Inspect and manage Sentry issues through Tachyon's operations API |
+| tachyon-slack-notify | [`.agents/skills/tachyon-slack-notify/`](.agents/skills/tachyon-slack-notify/) | Verify and send Slack notifications and answer thread replies |
+| incident-report | [`.agents/skills/incident-report/`](.agents/skills/incident-report/) | Incident and vulnerability reports: plain-language explanation first, technical evidence last |
+
+Every skill under `.agents/skills/` is bundled into the CLI, so `tachyon skills install` installs the version that matches your CLI. Re-run it after `tachyon self-update`.
 
 ### Installing Agent Skills
 
