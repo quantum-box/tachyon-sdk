@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+## tachyon-cli-v0.6.106
+
+### Added
+
+- `tachyon compute apps apply` now lists the tenant's Cloud Apps that the
+  manifest no longer declares (name, ID, and kind such as
+  `cloudflare_pages/nextjs`). It only lists them. `--prune` deletes them
+  after a y/N question; `--auto-approve` skips the question. A
+  non-interactive run with `--prune` but without `--auto-approve` stops
+  before changing anything, so CI never deletes apps silently. `--prune`
+  cannot be combined with `--app` or `--release-checks-only`, and
+  `tachyon manifest apply` and `tachyon reconcile` never delete.
+- Pruning goes through the same delete call as `tachyon compute apps delete`.
+
+### Changed
+
+- When a delete does not finish, `tachyon compute apps delete` and
+  `apps apply --prune` say that the app may already be hidden while its
+  provider resources remain, and how to retry by ID. When Cloudflare Pages
+  refuses to delete a project with too many deployments (code 8000076), the
+  message lists the `wrangler pages deployment` commands to clear them first.
+
 ## tachyon-cli-v0.6.105
 
 ### Added

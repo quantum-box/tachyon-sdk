@@ -70,6 +70,9 @@ pub async fn run(args: &ReconcileArgs, config: &Configuration, tenant_id: &str) 
                     change_control_token: args.change_control_token.clone(),
                     release_checks_only: false,
                     dry_run: args.dry_run,
+                    // Reconcile lists undeclared apps but never deletes.
+                    prune: false,
+                    auto_approve: false,
                 },
             },
         };

@@ -148,7 +148,7 @@ pub use scaling::ScalingCommand;
 pub(crate) use apps::{
     app_entry_to_api_body, normalize_cloud_apps_document, plan_env_vars,
     resolve_app_entry_for_environment, run_apps_apply, run_apps_apply_manifest, select_app_entries,
-    validate_generated_env_target, AppsApplyInput, AppsApplyManifestInput,
+    validate_generated_env_target, AppsApplyInput, AppsApplyManifestInput, UndeclaredAppsMode,
 };
 pub(crate) use env::validate_secret_key;
 
@@ -288,6 +288,8 @@ pub async fn run(
                 change_control_token,
                 release_checks_only,
                 dry_run,
+                prune,
+                auto_approve,
             } => {
                 run_apps_apply(AppsApplyInput {
                     api: &api,
@@ -298,6 +300,10 @@ pub async fn run(
                     change_control_token: change_control_token.as_deref(),
                     release_checks_only: *release_checks_only,
                     dry_run: *dry_run,
+                    undeclared: Some(UndeclaredAppsMode {
+                        prune: *prune,
+                        auto_approve: *auto_approve,
+                    }),
                 })
                 .await
             }
