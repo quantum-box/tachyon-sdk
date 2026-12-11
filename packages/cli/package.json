@@ -1,6 +1,6 @@
 {
   "name": "@tachyon-sdk/cli",
-  "version": "0.6.105",
+  "version": "0.6.106",
   "description": "Command-line interface for the Tachyon Platform",
   "license": "MIT",
   "bin": {

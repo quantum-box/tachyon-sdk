@@ -67,6 +67,16 @@ pub enum AppsCommand {
         /// Preview changes without mutating Cloud Apps
         #[arg(long)]
         dry_run: bool,
+        /// Delete the tenant's apps that the manifest no longer declares.
+        ///
+        /// Without this flag apply only lists them. With it, apply asks
+        /// y/N before deleting; a non-interactive run refuses unless
+        /// --auto-approve is also given.
+        #[arg(long, conflicts_with_all = ["app", "release_checks_only"])]
+        prune: bool,
+        /// Delete the apps --prune lists without asking
+        #[arg(long, requires = "prune")]
+        auto_approve: bool,
     },
     /// Re-sync manifest secret references from server-side sources of truth
     SyncSecrets {
@@ -371,9 +381,163 @@ pub(super) async fn run_apps_update(
 }
 
 pub(super) async fn run_apps_delete(api: &ApiClient, app_id: &str) -> Result<()> {
-    api.delete(&format!("/v1/compute/apps/{app_id}")).await?;
+    let app_name = api
+        .get::<AppResponse>(&format!("/v1/compute/apps/{app_id}"))
+        .await
+        .ok()
+        .map(|app| app.name);
+    delete_app(api, app_id, app_name.as_deref()).await?;
     println!("App {app_id} deleted.");
     Ok(())
+}
+
+/// The one way the CLI deletes a Cloud App: `apps delete` and
+/// `apps apply --prune` both come through here.
+async fn delete_app(api: &ApiClient, app_id: &str, app_name: Option<&str>) -> Result<()> {
+    api.delete(&format!("/v1/compute/apps/{app_id}"))
+        .await
+        .map_err(|error| anyhow!(delete_failure_message(app_id, app_name, &error.to_string())))
+}
+
+/// Says what a failed delete left behind and how to finish it.
+///
+/// The server marks the app deleted before it tears down provider
+/// resources, so after a cleanup failure the app is gone from `apps list`
+/// while those resources remain. Retrying by ID (not name) resumes the
+/// cleanup.
+fn delete_failure_message(app_id: &str, app_name: Option<&str>, error: &str) -> String {
+    let label = match app_name {
+        Some(name) => format!("{name} ({app_id})"),
+        None => app_id.to_string(),
+    };
+    let mut message = format!(
+        "deleting app {label} did not finish: {error}\n\
+         The app may already be hidden from `tachyon compute apps list` while some of its \
+         resources remain on the provider.\n\
+         Retry with the ID (the name no longer resolves): tachyon compute apps delete {app_id}"
+    );
+    if error.contains("8000076") {
+        let project = app_name.unwrap_or("<pages-project-name>");
+        message.push_str(&format!(
+            "\nCloudflare refused to delete Pages project {project} because it has too many \
+             deployments (code 8000076). Delete its old deployments first, then retry:\n  \
+             wrangler pages deployment list --project-name {project}\n  \
+             wrangler pages deployment delete <deployment-id> --project-name {project}\n  \
+             tachyon compute apps delete {app_id}"
+        ));
+    }
+    message
+}
+
+/// Apps the tenant has that the manifest does not declare: what
+/// `apps apply --prune` would delete.
+fn undeclared_apps<'a>(live: &'a [AppResponse], declared: &BTreeSet<&str>) -> Vec<&'a AppResponse> {
+    live.iter()
+        .filter(|app| !declared.contains(app.name.as_str()))
+        .collect()
+}
+
+fn app_kind(app: &AppResponse) -> String {
+    let target = app.deployment_target.as_deref().unwrap_or("-");
+    match app.framework.as_deref() {
+        Some(framework) => format!("{target}/{framework}"),
+        None => target.to_string(),
+    }
+}
+
+/// What apply does with apps the tenant has but the manifest does not
+/// declare.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct UndeclaredAppsMode {
+    pub(crate) prune: bool,
+    pub(crate) auto_approve: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PruneDecision {
+    /// List only; nothing is deleted.
+    ListOnly,
+    Delete,
+    /// Refuse before mutating anything: deleting needs an answer that
+    /// cannot be asked here.
+    RefuseNonInteractive,
+    Ask,
+}
+
+fn prune_decision(
+    prune: bool,
+    auto_approve: bool,
+    dry_run: bool,
+    interactive: bool,
+) -> PruneDecision {
+    match (prune && !dry_run, auto_approve, interactive) {
+        (false, _, _) => PruneDecision::ListOnly,
+        (true, true, _) => PruneDecision::Delete,
+        (true, false, true) => PruneDecision::Ask,
+        (true, false, false) => PruneDecision::RefuseNonInteractive,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UndeclaredApp {
+    id: String,
+    name: String,
+    kind: String,
+}
+
+fn print_undeclared_apps(apps: &[UndeclaredApp], manifest_label: &str, prune: bool, dry_run: bool) {
+    println!();
+    if apps.is_empty() {
+        println!("Not in {manifest_label}: <none>");
+        return;
+    }
+    println!(
+        "To delete (in this tenant, not in {manifest_label}): {}",
+        apps.len()
+    );
+    for app in apps {
+        println!("  - {} ({})  kind={}", app.name, app.id, app.kind);
+    }
+    if !prune {
+        println!("  next: re-run with --prune to delete them (asks y/N; --auto-approve skips the question)");
+    } else if dry_run {
+        println!("  next: re-run without --dry-run to delete them");
+    }
+}
+
+async fn prune_undeclared_apps(api: &ApiClient, apps: &[UndeclaredApp]) -> Result<usize> {
+    let mut failures = Vec::new();
+    let mut deleted = 0;
+    for app in apps {
+        match delete_app(api, &app.id, Some(&app.name)).await {
+            Ok(()) => {
+                deleted += 1;
+                println!("DELETED {} ({})", app.name, app.id);
+            }
+            Err(error) => {
+                println!("FAILED  {} ({})", app.name, app.id);
+                failures.push(error.to_string());
+            }
+        }
+    }
+    if failures.is_empty() {
+        Ok(deleted)
+    } else {
+        Err(anyhow!(
+            "{deleted}/{} undeclared apps deleted; {} failed:\n{}",
+            apps.len(),
+            failures.len(),
+            failures.join("\n")
+        ))
+    }
+}
+
+fn confirm_prune(count: usize) -> Result<bool> {
+    eprint!("Delete these {count} app(s)? This cannot be undone. [y/N] ");
+    io::stderr().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -552,6 +716,9 @@ pub(crate) struct AppsApplyInput<'a> {
     pub(crate) change_control_token: Option<&'a str>,
     pub(crate) release_checks_only: bool,
     pub(crate) dry_run: bool,
+    /// `None` skips the undeclared-app check (an apply limited to one app,
+    /// or one of several manifests that share a tenant).
+    pub(crate) undeclared: Option<UndeclaredAppsMode>,
 }
 
 pub(crate) async fn run_apps_apply(input: AppsApplyInput<'_>) -> Result<()> {
@@ -564,6 +731,7 @@ pub(crate) async fn run_apps_apply(input: AppsApplyInput<'_>) -> Result<()> {
         change_control_token,
         release_checks_only,
         dry_run,
+        undeclared,
     } = input;
     let manifest = load_cloud_apps_manifest(file)?;
     let manifest_label = file.display().to_string();
@@ -577,6 +745,7 @@ pub(crate) async fn run_apps_apply(input: AppsApplyInput<'_>) -> Result<()> {
         change_control_token,
         release_checks_only,
         dry_run,
+        undeclared,
     })
     .await
 }
@@ -591,6 +760,9 @@ pub(crate) struct AppsApplyManifestInput<'a> {
     pub(crate) change_control_token: Option<&'a str>,
     pub(crate) release_checks_only: bool,
     pub(crate) dry_run: bool,
+    /// `None` skips the undeclared-app check (an apply limited to one app,
+    /// or one of several manifests that share a tenant).
+    pub(crate) undeclared: Option<UndeclaredAppsMode>,
 }
 
 pub(crate) async fn run_apps_apply_manifest(input: AppsApplyManifestInput<'_>) -> Result<()> {
@@ -604,6 +776,7 @@ pub(crate) async fn run_apps_apply_manifest(input: AppsApplyManifestInput<'_>) -
         change_control_token,
         release_checks_only,
         dry_run,
+        undeclared,
     } = input;
 
     if release_checks_only && !is_production_environment(environment) {
@@ -634,6 +807,46 @@ pub(crate) async fn run_apps_apply_manifest(input: AppsApplyManifestInput<'_>) -
         validate_sentry_integration(api).await?;
     }
     let live: ListAppsResponse = api.get("/v1/compute/apps").await?;
+    let undeclared = match undeclared {
+        Some(mode) if selected_app.is_none() => {
+            let declared = plans
+                .iter()
+                .map(|plan| plan.name.as_str())
+                .collect::<BTreeSet<_>>();
+            let apps = undeclared_apps(&live.apps, &declared)
+                .into_iter()
+                .map(|app| UndeclaredApp {
+                    id: app.id.clone(),
+                    name: app.name.clone(),
+                    kind: app_kind(app),
+                })
+                .collect::<Vec<_>>();
+            let decision = if apps.is_empty() {
+                PruneDecision::ListOnly
+            } else {
+                prune_decision(
+                    mode.prune,
+                    mode.auto_approve,
+                    dry_run,
+                    io::stdin().is_terminal(),
+                )
+            };
+            if decision == PruneDecision::RefuseNonInteractive {
+                return Err(anyhow!(
+                    "--prune would delete {} app(s) not in {manifest_label} ({}); refusing without \
+                     confirmation in a non-interactive run. Nothing was changed. Pass \
+                     --auto-approve to delete them, or drop --prune.",
+                    apps.len(),
+                    apps.iter()
+                        .map(|app| app.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            Some((mode, apps, decision))
+        }
+        _ => None,
+    };
 
     println!("Manifest:    {manifest_label}");
     println!("Environment: {environment}");
@@ -809,6 +1022,22 @@ pub(crate) async fn run_apps_apply_manifest(input: AppsApplyManifestInput<'_>) -
 
     println!();
     println!("Summary: {created} created, {updated} updated, {unchanged} unchanged");
+
+    if let Some((mode, apps, decision)) = undeclared {
+        print_undeclared_apps(&apps, manifest_label, mode.prune, dry_run);
+        let delete = match decision {
+            PruneDecision::ListOnly | PruneDecision::RefuseNonInteractive => false,
+            PruneDecision::Delete => true,
+            PruneDecision::Ask => confirm_prune(apps.len())?,
+        };
+        if matches!(decision, PruneDecision::Ask) && !delete {
+            println!("Not deleted.");
+        }
+        if delete {
+            let deleted = prune_undeclared_apps(api, &apps).await?;
+            println!("Pruned: {deleted} deleted");
+        }
+    }
     Ok(())
 }
 
@@ -4126,5 +4355,58 @@ spec:
             .to_string();
 
         assert!(error.contains("multiple CloudApps documents contain app fieldadmin"));
+    }
+
+    #[test]
+    fn prune_decision_deletes_only_after_an_explicit_yes() {
+        // (prune, auto_approve, dry_run, interactive)
+        assert_eq!(
+            prune_decision(false, false, false, true),
+            PruneDecision::ListOnly
+        );
+        assert_eq!(
+            prune_decision(true, true, true, false),
+            PruneDecision::ListOnly
+        );
+        assert_eq!(prune_decision(true, false, false, true), PruneDecision::Ask);
+        assert_eq!(
+            prune_decision(true, false, false, false),
+            PruneDecision::RefuseNonInteractive
+        );
+        assert_eq!(
+            prune_decision(true, true, false, false),
+            PruneDecision::Delete
+        );
+    }
+
+    #[test]
+    fn undeclared_apps_are_the_live_apps_missing_from_the_manifest() {
+        let live: Vec<AppResponse> = serde_json::from_value(json!([
+            {"id": "app_a", "name": "kept"},
+            {"id": "app_b", "name": "old-help", "deployment_target": "cloudflare_pages", "framework": "nextjs"},
+        ]))
+        .unwrap();
+        let declared = BTreeSet::from(["kept", "new-app"]);
+
+        let undeclared = undeclared_apps(&live, &declared);
+
+        assert_eq!(undeclared.len(), 1);
+        assert_eq!(undeclared[0].id, "app_b");
+        assert_eq!(app_kind(undeclared[0]), "cloudflare_pages/nextjs");
+    }
+
+    #[test]
+    fn delete_failure_message_gives_retry_by_id_and_pages_steps() {
+        let message = delete_failure_message(
+            "app_b",
+            Some("old-help"),
+            "503: Pages project old-help cleanup failed: code 8000076",
+        );
+        assert!(message.contains("tachyon compute apps delete app_b"));
+        assert!(message.contains("wrangler pages deployment list --project-name old-help"));
+
+        let other = delete_failure_message("app_b", None, "503: route cleanup failed");
+        assert!(other.contains("tachyon compute apps delete app_b"));
+        assert!(!other.contains("wrangler"));
     }
 }

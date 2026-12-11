@@ -107,6 +107,9 @@ pub(crate) async fn run(
                         change_control_token: args.change_control_token.as_deref(),
                         release_checks_only: false,
                         dry_run,
+                        // Several manifests can share one tenant, so one
+                        // file cannot tell which apps are undeclared.
+                        undeclared: None,
                     })
                     .await
                 {

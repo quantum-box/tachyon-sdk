@@ -2359,7 +2359,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon"
-version = "0.6.105"
+version = "0.6.106"
 dependencies = [
  "anyhow",
  "async-trait",
