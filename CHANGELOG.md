@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## tachyon-cli-v0.6.107
+
+### Fixed
+
+- `tachyon manifest apply` and `tachyon compute apps apply` now store a
+  Cloud App's `cache` declaration when it is the only change in the manifest.
+  Before this, the declaration was dropped without an error. An empty
+  `cache: {rules: []}`, which removes the stored rules, is sent too.
+
 ## tachyon-cli-v0.6.106
 
 ### Added
