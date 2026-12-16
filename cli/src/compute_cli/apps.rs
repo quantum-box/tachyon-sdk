@@ -1208,12 +1208,14 @@ fn build_app_apply_plans(
             let sentry_plan = plan_sentry_integration(&entry)?;
             let has_resource_declarations = has_declarative_resource_declarations(&entry);
             let has_database_declarations = has_manifest_database_declarations(&entry);
+            let has_cache_declaration = entry.get("cache").is_some();
             let iac_manifest = if env_plan.secret_refs.is_empty()
                 && env_plan.server_managed_credentials.is_empty()
                 && env_plan.internal_service_refs.is_empty()
                 && sentry_plan.is_none()
                 && !has_resource_declarations
                 && !has_database_declarations
+                && !has_cache_declaration
             {
                 None
             } else {
@@ -3716,6 +3718,42 @@ spec:
                 .unwrap();
 
         assert!(plans[0].iac_manifest.is_none());
+    }
+
+    #[test]
+    fn cache_declaration_triggers_iac_manifest_and_passes_through() {
+        // PLT-7354: only the server-side ApplyManifest stores cache
+        // declarations, so a cache-only change must not take the direct
+        // compute path, which drops the field.
+        for cache in [
+            json!({"rules": [{
+                "name": "public-docs",
+                "paths": ["/docs/*"],
+                "methods": ["GET", "HEAD"],
+                "edgeTtl": "respect-origin"
+            }]}),
+            json!({"rules": []}),
+        ] {
+            let entry = json!({
+                "name": "plain-app",
+                "repository": {
+                    "url": "https://github.com/quantum-box/plain-app",
+                    "owner": "quantum-box",
+                    "name": "plain-app"
+                },
+                "cache": cache.clone()
+            });
+
+            let plans =
+                build_app_apply_plans(vec![entry], "tn_01ks18jhh1xvggktfzjx5jqsen", "production")
+                    .unwrap();
+            let manifest = plans[0]
+                .iac_manifest
+                .as_ref()
+                .expect("cache declaration did not trigger an IaC manifest");
+
+            assert_eq!(manifest["spec"]["cache"], cache);
+        }
     }
 
     #[test]
