@@ -71,10 +71,13 @@ pub fn runtime_auth_context() -> Option<RuntimeAuthContext> {
 }
 
 impl OAuthConfig {
+    /// `prompt=login` makes Cognito ask for credentials even when the browser
+    /// still holds a Hosted UI session, so each profile can log in as a
+    /// different account.
     pub fn authorize_url(&self, redirect_uri: &str, state: &str, code_challenge: &str) -> String {
         let scopes = self.scopes.join("+");
         format!(
-            "{}/oauth2/authorize?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
+            "{}/oauth2/authorize?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&code_challenge={}&code_challenge_method=S256&prompt=login",
             self.cognito_domain,
             urlencoding::encode(&self.client_id),
             urlencoding::encode(redirect_uri),
@@ -1086,6 +1089,7 @@ mod tests {
         assert!(url.contains("code_challenge=CHALLENGE"));
         assert!(url.contains("code_challenge_method=S256"));
         assert!(url.contains("scope=openid+profile"));
+        assert!(url.contains("prompt=login"));
     }
 
     #[test]

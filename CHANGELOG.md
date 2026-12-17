@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## tachyon-cli-v0.6.108
+
+### Fixed
+
+- `tachyon auth login` now asks Cognito for credentials every time
+  (`prompt=login`). Before this, a browser that was still signed in to the
+  Hosted UI logged in as that account straight away, so a second profile
+  could not log in as a different account.
+
 ## tachyon-cli-v0.6.107
 
 ### Fixed
