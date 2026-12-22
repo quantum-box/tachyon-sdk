@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## tachyon-cli-v0.6.109
+
 ### Changed
 
 - The bundled `tachyon-cli` skill now tells agents to reuse an existing auth
