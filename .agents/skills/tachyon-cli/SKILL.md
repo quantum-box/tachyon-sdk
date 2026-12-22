@@ -53,8 +53,9 @@ test run.
    creating it, and name it after the account (`demo` for `demo@...`), not
    after the tenant or task.
 
-`tachyon auth login` without `--profile` saves into the active profile, so
-signing in as a different account that way overwrites it.
+`tachyon auth login` without `--profile` (or `TACHYON_PROFILE`) saves into
+`default`, not the active profile, so signing in as a different account that way
+overwrites the credentials in `default`.
 
 ## Initial Setup (First-Time Use)
 
@@ -64,8 +65,7 @@ Make sure an auth profile exists:
 tachyon auth list
 ```
 
-If none is listed, log in. Without `--profile`, the CLI uses the active
-profile or creates `default`:
+If none is listed, log in. Without `--profile`, the CLI saves to `default`:
 
 ```bash
 tachyon auth login
