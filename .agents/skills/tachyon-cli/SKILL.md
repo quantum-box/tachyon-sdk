@@ -38,6 +38,25 @@ Check whether the app should use Tachyon Storage before proposing broader
 Cloudflare token permissions. Keep build success separate from working
 attachment upload/read.
 
+## Profiles: One Per Account, Not Per Tenant
+
+A profile is a signed-in account, and one profile can act on every tenant that
+account can access. Do not create a profile for a tenant, task, environment, or
+test run.
+
+1. Run `tachyon auth list` first and reuse an existing profile.
+2. To work on another tenant, pass `--tenant-id <tenant_id>` on the command. It
+   leaves the saved profile unchanged; `tachyon switch` rewrites it, so use that
+   only when the user asks to change the default tenant.
+3. Create a profile only when no existing one can do the job, typically because
+   the work needs an account that has no profile yet. Tell the user why before
+   creating it, and name it after the account (`demo` for `demo@...`), not
+   after the tenant or task.
+
+`tachyon auth login` without `--profile` (or `TACHYON_PROFILE`) saves into
+`default`, not the active profile, so signing in as a different account that way
+overwrites the credentials in `default`.
+
 ## Initial Setup (First-Time Use)
 
 Make sure an auth profile exists:
@@ -46,8 +65,7 @@ Make sure an auth profile exists:
 tachyon auth list
 ```
 
-If none is listed, log in. Without `--profile`, the CLI uses the active
-profile or creates `default`:
+If none is listed, log in. Without `--profile`, the CLI saves to `default`:
 
 ```bash
 tachyon auth login
