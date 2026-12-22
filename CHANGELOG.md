@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Changed
+
+- The bundled `tachyon-cli` skill now tells agents to reuse an existing auth
+  profile and pass `--tenant-id` for another tenant, instead of creating a
+  profile per tenant or task.
+
 ## tachyon-cli-v0.6.108
 
 ### Fixed
