@@ -27,9 +27,9 @@ pub enum ImageCommand {
         prompt: String,
 
         /// Model to use for generation
-        /// (e.g., gpt-image-2, gpt-image-1.5, gpt-image-1,
-        ///  gpt-image-1-mini, grok-2-image,
-        ///  gemini-2.0-flash-exp-image-generation)
+        /// (e.g., gpt-image-2, gemini-nano-banana-3 (Nano Banana 3),
+        ///  gpt-image-1.5, gpt-image-1, gpt-image-1-mini,
+        ///  grok-2-image)
         #[arg(long, short = 'm', default_value = "gpt-image-2")]
         model: String,
 
@@ -40,6 +40,24 @@ pub enum ImageCommand {
         /// Quality: low, medium, or high
         #[arg(long)]
         quality: Option<String>,
+
+        /// Output resolution: 1k, 2k, 4k, or 8k. Only supported with
+        /// model=gemini-nano-banana-3 (default 1k; higher costs more).
+        /// Cannot be combined with --size.
+        #[arg(long)]
+        resolution: Option<String>,
+
+        /// Aspect ratio, e.g. 16:9. gemini-nano-banana-3 accepts 1:1,
+        /// 2:3, 3:2, 3:4, 4:3, 4:5, 5:4, 9:16, 16:9, 21:9, 1:4, 4:1,
+        /// 1:8, and 8:1
+        #[arg(long)]
+        aspect_ratio: Option<String>,
+
+        /// Background: auto, opaque, or transparent. Only supported
+        /// with model=gemini-nano-banana-3; transparent returns PNG,
+        /// otherwise the image is JPEG.
+        #[arg(long)]
+        background: Option<String>,
 
         /// Number of images to generate (1-10)
         #[arg(long, default_value_t = 1)]
@@ -85,6 +103,12 @@ struct GenerateImageRequest {
     response_format: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     reference_images: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolution: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    aspect_ratio: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    background: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -175,13 +199,49 @@ fn is_supported_reference_image(bytes: &[u8]) -> bool {
     false
 }
 
-/// Determine the default image file extension from a model name.
-fn model_to_extension(model: &str) -> &'static str {
-    if model.contains("grok") {
-        "webp"
+/// Detects the image format from magic bytes and returns its file
+/// extension. Models do not all return the format their name suggests
+/// (Nano Banana 3 returns JPEG unless the background is transparent).
+fn sniff_extension(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpg")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("webp")
     } else {
-        "png"
+        None
     }
+}
+
+/// Builds the file path for one image of a generation.
+///
+/// A single image goes exactly where the user asked. Several images get
+/// a numbered name with the extension of their actual format.
+fn output_path(path: &str, index: usize, total: usize, ext: &str) -> String {
+    if total <= 1 {
+        return path.to_string();
+    }
+    let stem = [".png", ".jpg", ".jpeg", ".webp"]
+        .iter()
+        .find_map(|suffix| path.strip_suffix(suffix))
+        .unwrap_or(path);
+    format!("{stem}_{}.{ext}", index + 1)
+}
+
+/// Returns a warning when the file name promises a different format
+/// than the bytes written to it.
+fn extension_mismatch(path: &str, ext: &str) -> Option<String> {
+    let actual = path.rsplit_once('.')?.1.to_ascii_lowercase();
+    let actual = match actual.as_str() {
+        "jpeg" => "jpg",
+        "png" => "png",
+        "jpg" => "jpg",
+        "webp" => "webp",
+        _ => return None,
+    };
+    (actual != ext)
+        .then(|| format!("Note: the image is {ext}, but the file name ends in .{actual}"))
 }
 
 /// Fetch raw image bytes — either decode b64_json or download from URL.
@@ -190,7 +250,8 @@ async fn fetch_image_bytes(client: &Client, img: &ImageData) -> Result<(Vec<u8>,
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(b64)
             .context("Failed to decode base64 image data")?;
-        return Ok((bytes, "png"));
+        let ext = sniff_extension(&bytes).unwrap_or("png");
+        return Ok((bytes, ext));
     }
     if let Some(url) = &img.url {
         let response = client
@@ -215,7 +276,7 @@ async fn fetch_image_bytes(client: &Client, img: &ImageData) -> Result<(Vec<u8>,
             .bytes()
             .await
             .context("Failed to read image bytes from URL")?;
-        return Ok((bytes.to_vec(), ext));
+        return Ok((bytes.to_vec(), sniff_extension(&bytes).unwrap_or(ext)));
     }
     anyhow::bail!("Image has neither url nor b64_json data");
 }
@@ -293,6 +354,9 @@ pub async fn run(args: &ImageArgs, config: &Configuration, tenant_id: &str) -> R
             model,
             size,
             quality,
+            resolution,
+            aspect_ratio,
+            background,
             n,
             response_format,
             output,
@@ -306,6 +370,9 @@ pub async fn run(args: &ImageArgs, config: &Configuration, tenant_id: &str) -> R
                 model,
                 size.as_deref(),
                 quality.as_deref(),
+                resolution.as_deref(),
+                aspect_ratio.as_deref(),
+                background.as_deref(),
                 *n,
                 response_format,
                 output.as_deref(),
@@ -325,6 +392,9 @@ async fn generate(
     model: &str,
     size: Option<&str>,
     quality: Option<&str>,
+    resolution: Option<&str>,
+    aspect_ratio: Option<&str>,
+    background: Option<&str>,
     n: u8,
     response_format: &str,
     output: Option<&str>,
@@ -379,6 +449,9 @@ async fn generate(
                 n,
                 response_format: effective_format.to_string(),
                 reference_images,
+                resolution: resolution.map(String::from),
+                aspect_ratio: aspect_ratio.map(String::from),
+                background: background.map(String::from),
             },
         )
         .await?;
@@ -390,8 +463,6 @@ async fn generate(
     );
     let cost_usd = result.cost_nanodollars as f64 / 1_000_000_000.0;
     println!("Cost: ${cost_usd:.6}");
-
-    let ext = model_to_extension(model);
 
     // Reuse the auth-aware reqwest client for URL downloads
     let dl_client = api.client.clone();
@@ -418,14 +489,12 @@ async fn generate(
 
         // Save locally
         if let Some(path) = output {
-            let save_path = if result.data.len() > 1 {
-                let stem = path.trim_end_matches(&format!(".{ext}"));
-                format!("{stem}_{}.{ext}", i + 1)
-            } else {
-                path.to_string()
-            };
-            let (bytes, _detected_ext) = fetch_image_bytes(&dl_client, img).await?;
+            let (bytes, ext) = fetch_image_bytes(&dl_client, img).await?;
+            let save_path = output_path(path, i, result.data.len(), ext);
             save_to_file(&save_path, &bytes).await?;
+            if let Some(warning) = extension_mismatch(&save_path, ext) {
+                println!("  {warning}");
+            }
         }
 
         // Upload to Tachyon Storage
@@ -496,8 +565,71 @@ mod tests {
     }
 
     #[test]
-    fn maps_gpt_image_2_to_png_extension() {
-        assert_eq!(model_to_extension("gpt-image-2"), "png");
+    fn sniffs_the_extension_from_the_bytes() {
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0];
+        assert_eq!(sniff_extension(&jpeg), Some("jpg"));
+        let png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        assert_eq!(sniff_extension(&png), Some("png"));
+        assert_eq!(sniff_extension(b"RIFF\0\0\0\0WEBP"), Some("webp"));
+        assert_eq!(sniff_extension(b"GIF89a"), None);
+    }
+
+    #[test]
+    fn numbers_several_outputs_with_the_real_extension() {
+        assert_eq!(output_path("out.png", 0, 1, "jpg"), "out.png");
+        assert_eq!(output_path("out.png", 0, 2, "jpg"), "out_1.jpg");
+        assert_eq!(output_path("out", 1, 2, "png"), "out_2.png");
+        assert!(extension_mismatch("out.png", "jpg").is_some());
+        assert!(extension_mismatch("out.jpeg", "jpg").is_none());
+        assert!(extension_mismatch("out", "jpg").is_none());
+    }
+
+    #[test]
+    fn nano_banana_3_options_are_sent_only_when_given() {
+        let cli = TestCli::try_parse_from([
+            "test",
+            "generate",
+            "--prompt",
+            "hi",
+            "-m",
+            "gemini-nano-banana-3",
+            "--resolution",
+            "2k",
+            "--aspect-ratio",
+            "16:9",
+            "--background",
+            "transparent",
+        ])
+        .expect("parse should succeed");
+        let ImageCommand::Generate {
+            resolution,
+            aspect_ratio,
+            background,
+            ..
+        } = cli.cmd;
+        let request = |resolution, aspect_ratio, background| {
+            serde_json::to_value(GenerateImageRequest {
+                prompt: "hi".into(),
+                model: "gemini-nano-banana-3".into(),
+                size: None,
+                quality: None,
+                n: 1,
+                response_format: "url".into(),
+                reference_images: None,
+                resolution,
+                aspect_ratio,
+                background,
+            })
+            .unwrap()
+        };
+        let with = request(resolution, aspect_ratio, background);
+        assert_eq!(with["resolution"], "2k");
+        assert_eq!(with["aspect_ratio"], "16:9");
+        assert_eq!(with["background"], "transparent");
+        let without = request(None, None, None);
+        assert!(without.get("resolution").is_none());
+        assert!(without.get("aspect_ratio").is_none());
+        assert!(without.get("background").is_none());
     }
 
     #[tokio::test]
