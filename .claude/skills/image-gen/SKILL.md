@@ -34,6 +34,9 @@ tachyon image generate \
 | `--model` / `-m` | `gpt-image-1.5` | 使用モデル |
 | `--size` | — | 画像サイズ: `1024x1024`, `1024x1536`, `1536x1024`, `auto` |
 | `--quality` | — | 品質: `low`, `medium`, `high` |
+| `--resolution` | — | 解像度: `1k`, `2k`, `4k`, `8k` (`gemini-nano-banana-3` のみ。省略時 1k、大きいほど高い) |
+| `--aspect-ratio` | — | 縦横比: `16:9` など |
+| `--background` | — | 背景: `auto`, `opaque`, `transparent` (`gemini-nano-banana-3` のみ。透過は PNG、それ以外は JPEG) |
 | `--n` | `1` | 生成枚数 (1–10) |
 | `--output` / `-o` | — | ローカル保存パス (複数枚は `_1`, `_2` サフィックス) |
 | `--storage` | `false` | Tachyon Storage にアップロード |
@@ -43,6 +46,7 @@ tachyon image generate \
 | モデル | 特徴 |
 |--------|------|
 | `gpt-image-1.5` | 高品質・デフォルト |
+| `gemini-nano-banana-3` | Nano Banana 3 (出力: jpg、透過は png) |
 | `gpt-image-1` | バランス型 |
 | `gpt-image-1-mini` | 高速・軽量 |
 | `grok-2-image` | Grok 画像モデル (出力: webp) |
@@ -71,7 +75,18 @@ tachyon image generate \
 # → Storage key と公開URL を返す
 ```
 
-### パターン3: 複数枚生成
+### パターン3: Nano Banana 3 で横長の高解像度画像
+
+```bash
+tachyon image generate \
+  --prompt "wide banner of a mountain lake at dawn" \
+  --model gemini-nano-banana-3 \
+  --resolution 2k \
+  --aspect-ratio 16:9 \
+  --output ~/assets/banner.jpg
+```
+
+### パターン4: 複数枚生成
 
 ```bash
 tachyon image generate \

@@ -602,6 +602,14 @@ tachyon image generate \
   --size 1024x1024 \
   --storage
 
+# Nano Banana 3: 2K, wide, saved as JPEG
+tachyon image generate \
+  --prompt "wide banner of a mountain lake at dawn" \
+  --model gemini-nano-banana-3 \
+  --resolution 2k \
+  --aspect-ratio 16:9 \
+  --output banner.jpg
+
 # Multiple images
 tachyon image generate \
   --prompt "mobile app mockup screenshots" \

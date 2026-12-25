@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## tachyon-cli-v0.6.110
+
+### Added
+
+- `tachyon image generate` takes `--resolution`, `--aspect-ratio`, and
+  `--background`, so Nano Banana 3 (`-m gemini-nano-banana-3`) can be used at
+  1K to 8K, in wide or tall ratios, and with a transparent background.
+
+### Fixed
+
+- Generated images are saved and uploaded with the format they actually have.
+  A JPEG from Nano Banana 3 was uploaded to Tachyon Storage as `image/png`, and
+  numbered outputs were named `.png`.
+
 ## tachyon-cli-v0.6.109
 
 ### Changed
