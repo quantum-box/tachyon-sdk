@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## tachyon-cli-v0.6.111
+
+### Fixed
+
+- `tachyon manifest` now compares and sends `exchange.additionalTargets` and
+  `exchange.operatorParents` of an `OAuth2Resource`. Before, a manifest that
+  added them planned as Unchanged, and applying another change cleared them.
+
 ## tachyon-cli-v0.6.110
 
 ### Added

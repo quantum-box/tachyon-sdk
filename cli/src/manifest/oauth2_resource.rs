@@ -84,6 +84,14 @@ pub struct OAuth2ResourceSpec {
 pub struct OAuth2ResourceExchangeSpec {
     /// Resource URI of the issued token. Must be another resource.
     pub target: String,
+    /// Further resources an already exchanged token may be exchanged for
+    /// (ADR-0187).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_targets: Vec<String>,
+    /// Tenants whose direct children may be the operator an exchange acts
+    /// in. Empty means the resource's own tenant.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operator_parents: Vec<String>,
     pub actor: OAuth2ResourceExchangeActorSpec,
 }
 
@@ -149,6 +157,24 @@ fn validate_exchange(exchange: &OAuth2ResourceExchangeSpec, resource: &str) -> R
         return Err(anyhow!(
             "OAuth2Resource spec.exchange.target must be another resource"
         ));
+    }
+    let mut targets = std::collections::HashSet::from([exchange.target.as_str()]);
+    for target in &exchange.additional_targets {
+        validate_resource_uri(target)
+            .map_err(|error| anyhow!("OAuth2Resource spec.exchange.additionalTargets: {error}"))?;
+        if !targets.insert(target) {
+            return Err(anyhow!(
+                "OAuth2Resource spec.exchange.additionalTargets must not repeat a resource or the target: {target}"
+            ));
+        }
+    }
+    let mut parents = std::collections::HashSet::new();
+    for parent in &exchange.operator_parents {
+        if !parents.insert(parent) {
+            return Err(anyhow!(
+                "OAuth2Resource spec.exchange.operatorParents must not repeat a tenant: {parent}"
+            ));
+        }
     }
     let app_id = &exchange.actor.app_id;
     if app_id.is_empty() || app_id.chars().any(char::is_whitespace) {
@@ -342,10 +368,19 @@ pub(crate) fn classify(
 
 fn describe_exchange(exchange: Option<&OAuth2ResourceExchangeSpec>) -> String {
     match exchange {
-        Some(exchange) => format!(
-            "{} (actor {}/{})",
-            exchange.target, exchange.actor.app_id, exchange.actor.environment
-        ),
+        Some(exchange) => {
+            let mut text = format!(
+                "{} (actor {}/{})",
+                exchange.target, exchange.actor.app_id, exchange.actor.environment
+            );
+            if !exchange.additional_targets.is_empty() {
+                text += &format!(" additionalTargets {:?}", exchange.additional_targets);
+            }
+            if !exchange.operator_parents.is_empty() {
+                text += &format!(" operatorParents {:?}", exchange.operator_parents);
+            }
+            text
+        }
         None => "<none>".to_string(),
     }
 }
@@ -546,6 +581,52 @@ mod tests {
         assert_eq!(classify(Some(&stored), &spec).0, ChangeKind::Unchanged);
     }
 
+    fn exchange_json_with_lists() -> Value {
+        let mut exchange = exchange_json();
+        exchange["additionalTargets"] = serde_json::json!(["https://other.example"]);
+        exchange["operatorParents"] = serde_json::json!(["tn_01hjryxysgey07h5jz5wagqj0m"]);
+        exchange
+    }
+
+    #[test]
+    fn classify_reports_additional_targets_and_operator_parents_drift() {
+        let spec: OAuth2ResourceSpec = serde_json::from_value(serde_json::json!({
+            "resource": "https://library.example/mcp",
+            "scopes": ["mcp:read", "mcp:write"],
+            "clients": { "allowDynamicRegistration": true },
+            "exchange": exchange_json_with_lists()
+        }))
+        .unwrap();
+        let mut stored = live(None);
+        stored.exchange = Some(serde_json::from_value(exchange_json()).unwrap());
+        let (change, diff) = classify(Some(&stored), &spec);
+        assert_eq!(change, ChangeKind::Update);
+        assert_eq!(
+            diff,
+            vec![concat!(
+                "exchange: https://library.example (actor library-api/production)",
+                " -> https://library.example (actor library-api/production)",
+                " additionalTargets [\"https://other.example\"]",
+                " operatorParents [\"tn_01hjryxysgey07h5jz5wagqj0m\"]"
+            )
+            .to_string()]
+        );
+
+        stored.exchange = Some(serde_json::from_value(exchange_json_with_lists()).unwrap());
+        assert_eq!(classify(Some(&stored), &spec).0, ChangeKind::Unchanged);
+    }
+
+    #[test]
+    fn body_carries_additional_targets_and_operator_parents() {
+        let spec: OAuth2ResourceSpec = serde_json::from_value(serde_json::json!({
+            "resource": "https://library.example/mcp",
+            "exchange": exchange_json_with_lists()
+        }))
+        .unwrap();
+        let body = serde_json::to_value(ResourceBody::from_spec(None, &spec)).unwrap();
+        assert_eq!(body["exchange"], exchange_json_with_lists());
+    }
+
     #[test]
     fn body_always_carries_exchange() {
         let mut spec: OAuth2ResourceSpec = serde_json::from_value(serde_json::json!({
@@ -570,7 +651,20 @@ mod tests {
         blank_app["actor"]["appId"] = "".into();
         let mut bad_target = exchange_json();
         bad_target["target"] = "library.example".into();
-        for exchange in [self_target, blank_app, bad_target] {
+        let mut bad_additional = exchange_json();
+        bad_additional["additionalTargets"] = serde_json::json!(["other.example"]);
+        let mut repeats_target = exchange_json();
+        repeats_target["additionalTargets"] = serde_json::json!(["https://library.example"]);
+        let mut repeated_parent = exchange_json();
+        repeated_parent["operatorParents"] = serde_json::json!(["tn_01a", "tn_01a"]);
+        for exchange in [
+            self_target,
+            blank_app,
+            bad_target,
+            bad_additional,
+            repeats_target,
+            repeated_parent,
+        ] {
             assert!(parse(&manifest(serde_json::json!({
                 "resource": "https://library.example/mcp",
                 "exchange": exchange
