@@ -1,4 +1,5 @@
 use super::*;
+use crate::iac_cli::{is_unknown_field_error, notice_lines};
 use anyhow::Context;
 
 const DOCUMENT_TENANT_ID_KEY: &str = "__tachyonDocumentTenantId";
@@ -902,6 +903,7 @@ pub(crate) async fn run_apps_apply_manifest(input: AppsApplyManifestInput<'_>) -
         };
 
         let has_iac_env_refs = plan.iac_manifest.is_some();
+        let mut notices = Vec::new();
         let (env_changed, mut missing_secrets) =
             apply_env_plan(api, &app_id, &plan.env_plan, dry_run)
                 .await
@@ -924,16 +926,17 @@ pub(crate) async fn run_apps_apply_manifest(input: AppsApplyManifestInput<'_>) -
                             fully_completed,
                         )
                     })?;
-                apply_compute_cloud_app_manifest(api, manifest, false, change_control_token)
-                    .await
-                    .with_context(|| {
-                        app_apply_failure_context(
-                            &plan.name,
-                            app_position,
-                            total_apps,
-                            fully_completed,
-                        )
-                    })?;
+                notices =
+                    apply_compute_cloud_app_manifest(api, manifest, false, change_control_token)
+                        .await
+                        .with_context(|| {
+                            app_apply_failure_context(
+                                &plan.name,
+                                app_position,
+                                total_apps,
+                                fully_completed,
+                            )
+                        })?;
                 missing_secrets =
                     find_missing_secret_refs(api, &app_id, &plan.env_plan.secret_refs)
                         .await
@@ -1018,6 +1021,9 @@ pub(crate) async fn run_apps_apply_manifest(input: AppsApplyManifestInput<'_>) -
             println!("  missing secrets: {}", missing_secrets.join(", "));
             println!("  next:        tachyon compute env set {app_id} KEY=<value>");
         }
+        for notice in notices {
+            println!("  {notice}");
+        }
     }
 
     println!();
@@ -1096,8 +1102,12 @@ async fn run_release_checks_only(
         return Ok(());
     }
 
-    apply_compute_cloud_app_manifest(api, &iac_manifest, true, change_control_token).await?;
+    let notices =
+        apply_compute_cloud_app_manifest(api, &iac_manifest, true, change_control_token).await?;
     println!("Release-check contract reconciled for {app_name}.");
+    for notice in notices {
+        println!("{notice}");
+    }
     Ok(())
 }
 
@@ -1209,6 +1219,10 @@ fn build_app_apply_plans(
             let has_resource_declarations = has_declarative_resource_declarations(&entry);
             let has_database_declarations = has_manifest_database_declarations(&entry);
             let has_cache_declaration = entry.get("cache").is_some();
+            // Only the server-side ApplyManifest stores these, so that the
+            // direct compute path would drop them without a word.
+            let has_messaging_declaration =
+                entry.get("messaging").is_some() || entry.get("subscriptions").is_some();
             let iac_manifest = if env_plan.secret_refs.is_empty()
                 && env_plan.server_managed_credentials.is_empty()
                 && env_plan.internal_service_refs.is_empty()
@@ -1216,6 +1230,7 @@ fn build_app_apply_plans(
                 && !has_resource_declarations
                 && !has_database_declarations
                 && !has_cache_declaration
+                && !has_messaging_declaration
             {
                 None
             } else {
@@ -2587,7 +2602,7 @@ async fn apply_compute_cloud_app_manifest(
     manifest: &Value,
     release_checks_only: bool,
     change_control_token: Option<&str>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     if !release_checks_only {
         save_compute_cloud_app_manifest(api, manifest, change_control_token).await?;
     }
@@ -2605,18 +2620,31 @@ async fn apply_compute_cloud_app_manifest(
         apply_input["releaseChecksOnly"] = Value::Bool(true);
         apply_input["releaseChecksManifest"] = Value::String(serde_json::to_string(manifest)?);
     }
-    let body = json!({
-        "query": r#"
-          mutation ApplyManifest($input: ApplyManifestInput!) {
-            applyManifest(input: $input) { success }
-          }
-        "#,
-        "variables": {
-            "input": apply_input
+    let request = |selection: &str| {
+        json!({
+            "query": format!(
+                "mutation ApplyManifest($input: ApplyManifestInput!) {{ \
+                 applyManifest(input: $input) {{ {selection} }} }}"
+            ),
+            "variables": { "input": apply_input }
+        })
+    };
+    let data = match graphql_request_with_change_control(
+        api,
+        request("success notices"),
+        change_control_token,
+    )
+    .await
+    {
+        // An older tachyon-api rejects the query before it applies anything.
+        Err(error) if is_unknown_field_error(&error.to_string(), "notices") => {
+            graphql_request_with_change_control(api, request("success"), change_control_token)
+                .await?
         }
-    });
-    let data = graphql_request_with_change_control(api, body, change_control_token).await?;
-    ensure_apply_manifest_succeeded(&data)
+        result => result?,
+    };
+    ensure_apply_manifest_succeeded(&data)?;
+    Ok(notice_lines(&data["applyManifest"]))
 }
 
 fn ensure_apply_manifest_succeeded(data: &Value) -> Result<()> {
@@ -3753,6 +3781,36 @@ spec:
                 .expect("cache declaration did not trigger an IaC manifest");
 
             assert_eq!(manifest["spec"]["cache"], cache);
+        }
+    }
+
+    #[test]
+    fn messaging_declaration_triggers_iac_manifest_and_passes_through() {
+        for (key, value) in [
+            ("messaging", json!(true)),
+            ("messaging", json!(false)),
+            ("subscriptions", json!(["shop/order.placed"])),
+            ("subscriptions", json!([])),
+        ] {
+            let mut entry = json!({
+                "name": "plain-app",
+                "repository": {
+                    "url": "https://github.com/quantum-box/plain-app",
+                    "owner": "quantum-box",
+                    "name": "plain-app"
+                }
+            });
+            entry[key] = value.clone();
+
+            let plans =
+                build_app_apply_plans(vec![entry], "tn_01ks18jhh1xvggktfzjx5jqsen", "production")
+                    .unwrap();
+            let manifest = plans[0]
+                .iac_manifest
+                .as_ref()
+                .expect("messaging declaration did not trigger an IaC manifest");
+
+            assert_eq!(manifest["spec"][key], value);
         }
     }
 

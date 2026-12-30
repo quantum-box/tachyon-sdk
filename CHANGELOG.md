@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## tachyon-cli-v0.6.112
+
+### Added
+
+- `tachyon iac apply`, `tachyon manifest apply`, and `tachyon compute apps
+  apply` print a `Notice:` line for each thing that Tachyon accepted but that
+  does not work yet, such as a subscription to an app that does not exist, or
+  Messaging being switched off for the company.
+
+### Fixed
+
+- `tachyon manifest apply` and `tachyon compute apps apply` now store
+  `messaging` and `subscriptions` of an app that declares nothing else for the
+  server to manage. Before, they were dropped without a word.
+
 ## tachyon-cli-v0.6.111
 
 ### Fixed
