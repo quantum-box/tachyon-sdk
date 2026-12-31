@@ -48,6 +48,8 @@ pub enum WorkerCommand {
     Restart,
     /// Run the worker foreground process used by systemd
     Run(RunArgs),
+    /// Run your own Coding Jobs on this machine and open pull requests
+    Own(crate::own_worker::OwnArgs),
 }
 
 #[derive(Args)]
@@ -130,6 +132,7 @@ pub async fn run(
         WorkerCommand::Stop => systemctl_simple("stop"),
         WorkerCommand::Restart => systemctl_simple("restart"),
         WorkerCommand::Run(run_args) => run_foreground(run_args, config, tenant_id).await,
+        WorkerCommand::Own(args) => crate::own_worker::run(args, config, tenant_id, profile).await,
     }
 }
 
@@ -1653,7 +1656,7 @@ fn quote_env_value(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-fn default_worker_id() -> String {
+pub(crate) fn default_worker_id() -> String {
     let host = hostname().unwrap_or_else(|| "local".to_string());
     let sanitized: String = host
         .chars()
@@ -1668,7 +1671,7 @@ fn default_worker_id() -> String {
     format!("worker-{sanitized}")
 }
 
-fn hostname() -> Option<String> {
+pub(crate) fn hostname() -> Option<String> {
     StdCommand::new("hostname")
         .output()
         .ok()
@@ -1682,7 +1685,7 @@ fn hostname() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-fn system_info() -> serde_json::Value {
+pub(crate) fn system_info() -> serde_json::Value {
     json!({
         "os": env::consts::OS,
         "arch": env::consts::ARCH,
@@ -1728,7 +1731,7 @@ fn current_id(flag: &str) -> Result<u32> {
 /// `uid:gid` of the worker process. Job containers run as this identity:
 /// with `--cap-drop=ALL` a root container cannot bypass file permissions, so
 /// only the owner of the mounted workspace and Codex home can use them.
-fn host_container_user() -> Result<String> {
+pub(crate) fn host_container_user() -> Result<String> {
     Ok(format!("{}:{}", current_uid()?, current_gid()?))
 }
 
@@ -1816,7 +1819,7 @@ fn run_command(program: &str, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-async fn shutdown_signal() {
+pub(crate) async fn shutdown_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};

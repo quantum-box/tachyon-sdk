@@ -30,6 +30,51 @@ sudo tachyon --profile work --tenant-id tn_xxxx worker start
 Before installation it performs a best-effort CLI self update unless
 `--no-update` is passed.
 
+## Your Own Machine
+
+`tachyon worker own` runs the Coding Jobs that you create for your own Mac or
+PC. The worker belongs to you: Tachyon Cloud gives it only jobs that you
+yourself created for this worker, and nobody else in the company can send it
+one. It uses your own sign-in, so no service account or API key is made. The
+company must have the feature (`aip.own_worker`) switched on.
+
+It needs Docker, `gh auth login`, and a Codex sign-in kept in
+`~/.codex/auth.json`.
+
+```sh
+# Run while the shell is open
+tachyon worker own run --repo acme/app --repo acme/web --jobs 3 --memory 8g
+
+# macOS: keep it running from login, with the same options
+tachyon worker own install --repo acme/app --jobs 3
+tachyon worker own uninstall
+
+# Give this machine a job
+tachyon worker own ask --repo acme/app "Fix the typo on the sign-in page"
+```
+
+For each job the worker:
+
+1. Fetches the default branch into its own copy under `~/.tachyon/own-worker`.
+   Your checkouts are not read or changed.
+2. Runs `codex exec` in a container that sees that copy, a Codex home of its
+   own, and your `auth.json`. It has no GitHub credential.
+3. Commits what changed, pushes `tachyon/<job id>`, and opens a draft pull
+   request with your `gh` sign-in. It never pushes another branch or merges.
+
+What to know before you turn it on:
+
+- The container can read your Codex sign-in and has network access. The worker
+  refuses to publish a change, answer or error that contains it, but it cannot
+  watch what a job sends over the network. List only repositories you trust.
+- A job cannot choose the image, mounts or environment. Set them with
+  `--image`, `--memory` and `--cpus`. The default image has no Rust toolchain;
+  a repository that builds Rust needs an image with both Rust and `codex`.
+- A job that names a repository missing from `--repo` fails without starting.
+- Stopping the worker stops its jobs and reports them as failed.
+- Changes to submodules are not published, and repositories that use Git LFS
+  are not supported: the contents of LFS files are not uploaded.
+
 ## Runtime Model
 
 - Default provider is `containerized_codex`.

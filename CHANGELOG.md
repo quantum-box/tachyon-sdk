@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## tachyon-cli-v0.6.113
+
+### Added
+
+- `tachyon worker own` runs your own Coding Jobs on your machine. Each job
+  works on a fresh clone in a Docker container with your Codex sign-in, and
+  the result becomes a draft pull request. `own install` keeps it running in
+  the background on macOS, and `own ask` gives the machine a job. Tachyon
+  Cloud accepts such a worker only where the feature is switched on.
+
 ## tachyon-cli-v0.6.112
 
 ### Added
