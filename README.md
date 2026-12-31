@@ -456,7 +456,7 @@ flags or environment variables:
 | `TACHYON_WORKER_ALLOWED_IMAGES` | `,`-separated images a job may request besides `CODEX_CONTAINER_IMAGE`. |
 | `TACHYON_WORKER_ALLOWED_NETWORKS` | `,`-separated networks an app-server job may request besides host loopback. |
 
-To run your own Coding Jobs on your Mac or PC and get draft pull requests, use
+To run your own Coding Jobs on your Mac and get draft pull requests, use
 `tachyon worker own run --repo owner/name`.
 
 See [docs/worker-runtime.md](docs/worker-runtime.md) for foreground and

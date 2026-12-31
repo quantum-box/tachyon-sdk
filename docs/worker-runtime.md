@@ -32,20 +32,20 @@ Before installation it performs a best-effort CLI self update unless
 
 ## Your Own Machine
 
-`tachyon worker own` runs the Coding Jobs that you create for your own Mac or
-PC. The worker belongs to you: Tachyon Cloud gives it only jobs that you
-yourself created for this worker, and nobody else in the company can send it
-one. It uses your own sign-in, so no service account or API key is made. The
-company must have the feature (`aip.own_worker`) switched on.
+`tachyon worker own` runs the Coding Jobs that you create for your own Mac.
+The worker belongs to you: Tachyon Cloud gives it only jobs that you yourself
+created for this worker, and nobody else in the company can send it one. It
+uses your own sign-in, so no service account or API key is made. The company
+must have the feature (`aip.own_worker`) switched on.
 
-It needs Docker, `gh auth login`, a git name and email, and a Codex sign-in
-kept in `~/.codex/auth.json`.
+It needs macOS, `gh auth login`, a git name and email, and
+[pi](https://github.com/quantum-box/pi-rs) signed in to a model.
 
 ```sh
 # Run while the shell is open
-tachyon worker own run --repo acme/app --repo acme/web --jobs 3 --memory 8g
+tachyon worker own run --repo acme/app --repo acme/web --jobs 3
 
-# macOS: keep it running from login, with the same options
+# Keep it running from login, with the same options
 tachyon worker own install --repo acme/app --jobs 3
 tachyon worker own uninstall
 
@@ -53,31 +53,50 @@ tachyon worker own uninstall
 tachyon worker own ask --repo acme/app "Fix the typo on the sign-in page"
 ```
 
+Your Bot can give it work too, and shows whether the machine answers.
+
 For each job the worker:
 
 1. Fetches the default branch into its own copy under `~/.tachyon/own-worker`.
    Your checkouts are not read or changed.
-2. Runs `codex exec` in a container that sees that copy, a Codex home of its
-   own, and your `auth.json`. It has no GitHub credential.
+2. Runs pi on that copy, in a macOS sandbox, with your toolchain. Pi uses the
+   provider and model you set it to; `--provider` and `--model` choose others.
 3. Commits what changed, pushes `tachyon/<job id>`, and opens a draft pull
    request with your `gh` sign-in. It never pushes another branch or merges.
 
-What to know before you turn it on:
+A follow-up continues the same conversation, copy, branch and pull request. It
+is refused when the pull request is closed or merged, when someone else pushed
+to the branch, or when the work was last used more than `--keep-days` (7) ago,
+after which the copy is deleted.
 
-- The container can read your Codex sign-in and has network access. The worker
-  refuses to publish a change, answer or error that contains it, but it cannot
-  watch what a job sends over the network. List only repositories you trust.
-- A job cannot choose the image, mounts or environment. Set them with
-  `--image`, `--memory` and `--cpus`. The default image has no Rust toolchain;
-  a repository that builds Rust needs an image with both Rust and `codex`.
+What a job can do on your Mac:
+
+- It writes only to its own copy, a temporary folder, and the caches of cargo,
+  npm, pnpm, uv, pip, Go and sccache. `--allow-write` opens another folder.
+- It cannot read `~/.ssh`, `~/.aws`, the sign-ins of `gh`, Codex, Claude and
+  Tachyon, keychain files or browser data, and it cannot start `security`,
+  `open`, `osascript` or `launchctl`. It reaches no local socket, so neither
+  Docker nor an SSH agent works in it.
+- It can read other files, use the network, and use pi's sign-in. The worker
+  refuses to publish a change, answer or error that contains that sign-in, but
+  it cannot watch what a job sends. List only repositories you trust.
+- Your pi extensions and MCP servers are not loaded.
+
+Also:
+
 - A job that names a repository missing from `--repo` fails without starting.
-- Stopping the worker stops its jobs and reports them as failed.
+- Large builds share the machine: start with `--jobs 2` for a big Rust
+  repository.
+- Stopping the worker stops its jobs and reports them as failed. They can be
+  continued.
+- The Mac stays awake while a job runs, also on battery, unless the lid is
+  closed.
 - Changes to submodules are not published, and repositories that use Git LFS
   are not supported: the contents of LFS files are not uploaded.
 
 ## Runtime Model
 
-- Default provider is `containerized_codex`.
+- Default provider of `worker run` is `containerized_codex`.
 - Jobs are claimed from `POST /v1/agent/coding-jobs/claim`.
 - Results are reported to
   `POST /v1/agent/coding-jobs/{coding_job_id}/worker-complete`.

@@ -1,21 +1,21 @@
 //! `tachyon worker own`: this machine runs its owner's Coding Jobs.
 //!
 //! Unlike `tachyon worker run`, the worker belongs to the signed-in person.
-//! Tachyon Cloud hands it only the jobs that person created for it. Each job
-//! gets a fresh clone of the repository's default branch, Codex edits it in
-//! a Docker container, and the host commits the result, pushes a new branch
-//! and opens a draft pull request.
+//! Tachyon Cloud hands it only the jobs that person created for it, on a
+//! screen or through their Bot. Each job gets a fresh clone of the
+//! repository's default branch, pi edits it, and the worker commits the
+//! result, pushes a new branch and opens a draft pull request. A follow-up
+//! continues the same conversation, clone, branch and pull request.
 //!
-//! The container is the boundary. It sees the clone, its own Codex home and
-//! nothing else of the host, and it holds no GitHub credential. Everything
-//! it leaves behind is untrusted: the host never runs git with the
-//! container's `.git`, and takes only file contents from it.
+//! [`sandbox`] is the boundary around pi. Everything pi leaves behind is
+//! untrusted: the worker never runs git with the clone's own `.git`, and
+//! takes only file contents from it.
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, Subcommand};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
@@ -24,25 +24,22 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tachyon_sdk::apis::configuration::Configuration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
 use crate::auth;
 use crate::client::{http_error_status, ApiClient};
-use crate::worker_cli::{default_worker_id, host_container_user, hostname, system_info};
+use crate::worker_cli::{default_worker_id, hostname, system_info};
 
-const PROVIDER: &str = "containerized_codex";
-const DEFAULT_IMAGE: &str = "ghcr.io/quantum-box/codex-runner:latest";
+mod sandbox;
+mod sign_in;
+mod turn;
+
+const PROVIDER: &str = "containerized_pi";
 const LAUNCHD_LABEL: &str = "app.txcloud.tachyon.own-worker";
 const GITHUB: &str = "https://github.com";
-/// Events kept for the job's page. The API refuses more than 1 MiB.
-const EVENT_LIMIT: usize = 300;
-const EVENT_BYTES: usize = 256 * 1024;
 const TEXT_BYTES: usize = 32 * 1024;
-/// Shorter values of the Codex login are not secrets (`null`, a mode name).
-const SECRET_MIN_LEN: usize = 20;
 
 #[derive(Args)]
 pub struct OwnArgs {
@@ -72,17 +69,22 @@ struct RunArgs {
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(1..=16))]
     jobs: u32,
 
-    /// Docker image with `codex` and the tools the repositories need.
-    #[arg(long, default_value = DEFAULT_IMAGE)]
-    image: String,
-
-    /// Memory limit of one job.
-    #[arg(long, default_value = "4g")]
-    memory: String,
-
-    /// CPU limit of one job.
+    /// Model provider of pi. Defaults to the one pi is set to.
     #[arg(long)]
-    cpus: Option<String>,
+    provider: Option<String>,
+
+    /// Model of pi. Defaults to the one pi is set to.
+    #[arg(long)]
+    model: Option<String>,
+
+    /// Another folder jobs may write to, such as a build cache. Repeat for
+    /// more.
+    #[arg(long = "allow-write")]
+    writable: Vec<PathBuf>,
+
+    /// Days after its last turn that work can be continued.
+    #[arg(long, default_value_t = 7)]
+    keep_days: u64,
 
     /// Stop a job after this many minutes.
     #[arg(long, default_value_t = 120)]
@@ -162,7 +164,7 @@ async fn ask(args: &AskArgs, config: &Configuration, tenant_id: &str) -> Result<
                 "prompt": args.prompt,
                 "worker_id": worker_id,
                 "use_worktree": true,
-                "metadata": { "repository": args.repository },
+                "metadata": { "repository": args.repository, "execution_backend": "own_worker" },
             }),
         )
         .await
@@ -177,19 +179,18 @@ struct Settings {
     worker_id: String,
     repositories: Vec<String>,
     parallel: usize,
-    image: String,
-    memory: String,
-    cpus: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
     timeout: Duration,
-    container_user: String,
+    keep: Duration,
     /// Clones and job directories. Only this worker writes here.
     root: PathBuf,
-    /// The person's own Codex sign-in.
-    codex_login: PathBuf,
+    places: sandbox::Places,
     git_base: String,
     /// Name and email of the commits.
     author: (String, String),
-    docker: PathBuf,
+    sandbox: PathBuf,
+    pi: PathBuf,
     gh: PathBuf,
 }
 
@@ -203,23 +204,39 @@ impl Settings {
         {
             bail!("worker id may contain only letters, digits, '-' and '_'");
         }
-        let codex_home = env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".codex"));
+        let folder = |names: &[&str], default: &str| {
+            names
+                .iter()
+                .find_map(env::var_os)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(default))
+        };
+        let mut writable = Vec::new();
+        for path in &args.writable {
+            writable.push(
+                path.canonicalize()
+                    .with_context(|| format!("{} is not a folder", path.display()))?,
+            );
+        }
         Ok(Self {
             root: home.join(".tachyon").join("own-worker").join(&worker_id),
             worker_id,
             repositories: args.repositories.clone(),
             parallel: args.jobs as usize,
-            image: args.image.clone(),
-            memory: args.memory.clone(),
-            cpus: args.cpus.clone(),
+            provider: args.provider.clone(),
+            model: args.model.clone(),
             timeout: Duration::from_secs(args.timeout_minutes * 60),
-            container_user: host_container_user()?,
-            codex_login: codex_home.join("auth.json"),
+            keep: Duration::from_secs(args.keep_days * 24 * 60 * 60),
+            places: sandbox::Places {
+                cargo_home: folder(&["CARGO_HOME"], ".cargo"),
+                pi_home: folder(&["PI_RS_HOME", "PI_CODING_AGENT_DIR"], ".pi-rs"),
+                extra: writable,
+                home,
+            },
             git_base: GITHUB.to_string(),
             author: (git_identity("user.name")?, git_identity("user.email")?),
-            docker: "docker".into(),
+            sandbox: sandbox::PROGRAM.into(),
+            pi: "pi".into(),
             gh: "gh".into(),
         })
     }
@@ -228,9 +245,82 @@ impl Settings {
         self.root.join("jobs").join(job_id)
     }
 
-    fn container(&self, job_id: &str) -> String {
-        format!("tachyon-own-{}", job_id.to_lowercase())
+    fn workspace(&self, id: &str) -> Workspace {
+        Workspace {
+            dir: self.root.join("workspaces").join(id),
+        }
     }
+}
+
+/// What the tasks of one worker share.
+#[derive(Default)]
+struct Shared {
+    fetching: Mutex<()>,
+    /// Workspaces a job works in now.
+    busy: std::sync::Mutex<HashSet<String>>,
+}
+
+struct Busy<'a>(&'a Shared, String);
+
+impl Shared {
+    fn enter(&self, workspace: &str) -> Result<Busy<'_>> {
+        if !self.busy.lock().unwrap().insert(workspace.to_string()) {
+            bail!("Another job is still working on this; ask again when it ends");
+        }
+        Ok(Busy(self, workspace.to_string()))
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.busy.lock().unwrap().remove(&self.1);
+    }
+}
+
+/// One piece of work across its turns: the clone, the conversation, and
+/// what was published.
+struct Workspace {
+    dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Published {
+    repository: String,
+    base: String,
+    branch: Option<String>,
+    pr_url: Option<String>,
+}
+
+impl Workspace {
+    fn session(&self) -> PathBuf {
+        self.dir.join("session").join("session.jsonl")
+    }
+
+    fn state(&self) -> PathBuf {
+        self.dir.join("state.json")
+    }
+
+    fn load(&self) -> Option<Published> {
+        serde_json::from_slice(&fs::read(self.state()).ok()?).ok()
+    }
+
+    /// Also marks when the work was last used.
+    fn save(&self, published: &Published) -> Result<()> {
+        fs::write(self.state(), serde_json::to_vec(published)?).context("failed to record the work")
+    }
+}
+
+/// The folder a job works in: its own, or that of the work it continues.
+fn workspace_id(job: &Job) -> &str {
+    job.metadata
+        .get("own_workspace_id")
+        .and_then(Value::as_str)
+        .unwrap_or(&job.coding_job_id)
+}
+
+/// Names a directory, so nothing but what a ULID has.
+fn is_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
 /// Asked at the start: without it a job would fail only after it ran.
@@ -330,7 +420,7 @@ impl Cloud {
                     "capabilities": [PROVIDER],
                     "max_concurrent_jobs": settings.parallel,
                     "version": env!("CARGO_PKG_VERSION"),
-                    "system_info": system_info(),
+                    "system_info": described(settings),
                     "own": true,
                 }),
             )
@@ -402,6 +492,16 @@ impl Cloud {
     }
 }
 
+/// The repositories tell the owner's Bot what it can ask this machine for.
+fn described(settings: &Settings) -> Value {
+    let mut info = json!(system_info());
+    if !info.is_object() {
+        info = json!({});
+    }
+    info["repositories"] = json!(settings.repositories);
+    info
+}
+
 fn is_final(status: reqwest::StatusCode) -> bool {
     status.is_client_error()
         && !matches!(
@@ -419,10 +519,11 @@ async fn serve(settings: Arc<Settings>, cloud: Arc<Cloud>) -> Result<()> {
     println!("repositories: {}", settings.repositories.join(", "));
     report_interrupted(&settings, &cloud).await;
 
-    let repositories = Arc::new(Mutex::new(()));
+    let shared = Arc::new(Shared::default());
     let mut running = JoinSet::new();
     let mut shutdown = Box::pin(crate::worker_cli::shutdown_signal());
     let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
+    let mut sweep = tokio::time::interval(Duration::from_secs(60 * 60));
     let mut poll = Duration::from_secs(3);
     loop {
         tokio::select! {
@@ -437,6 +538,7 @@ async fn serve(settings: Arc<Settings>, cloud: Arc<Cloud>) -> Result<()> {
                     eprintln!("Heartbeat failed: {error:#}");
                 }
             }
+            _ = sweep.tick() => forget_old_work(&settings, &shared),
             _ = tokio::time::sleep(poll), if running.len() < settings.parallel => {
                 match cloud.claim().await {
                     Ok(Some(job)) => {
@@ -445,7 +547,7 @@ async fn serve(settings: Arc<Settings>, cloud: Arc<Cloud>) -> Result<()> {
                         running.spawn(handle(
                             settings.clone(),
                             cloud.clone(),
-                            repositories.clone(),
+                            shared.clone(),
                             job,
                         ));
                     }
@@ -459,8 +561,7 @@ async fn serve(settings: Arc<Settings>, cloud: Arc<Cloud>) -> Result<()> {
         }
     }
 
-    // Aborting drops the `docker run` clients; the containers are removed and
-    // their jobs reported as stopped.
+    // Aborting ends what the jobs run; they are reported as stopped.
     running.shutdown().await;
     report_interrupted(&settings, &cloud).await;
     if let Err(error) = cloud.deregister().await {
@@ -471,21 +572,16 @@ async fn serve(settings: Arc<Settings>, cloud: Arc<Cloud>) -> Result<()> {
 }
 
 async fn check_host(settings: &Settings) -> Result<()> {
-    if !settings.codex_login.is_file() {
-        bail!(
-            "{} is missing. Sign in with `codex login` and keep the login in a file \
-             (`cli_auth_credentials_store = \"file\"` in ~/.codex/config.toml)",
-            settings.codex_login.display()
-        );
-    }
-    output(Command::new(&settings.docker).args(["version", "--format", "{{.Server.Version}}"]))
+    sandbox::check(&settings.sandbox)?;
+    output(Command::new(&settings.pi).arg("--version"))
         .await
-        .context("Docker is not running")?;
+        .context("pi is not installed; it must be on PATH")?;
     output(Command::new(&settings.gh).args(["auth", "status", "--hostname", "github.com"]))
         .await
         .context("GitHub CLI is not signed in; run `gh auth login`")?;
     fs::create_dir_all(settings.root.join("jobs"))?;
     fs::create_dir_all(settings.root.join("repositories"))?;
+    fs::create_dir_all(settings.root.join("workspaces"))?;
     Ok(())
 }
 
@@ -496,10 +592,14 @@ async fn report_interrupted(settings: &Settings, cloud: &Cloud) {
     };
     for entry in entries.flatten() {
         let job_id = entry.file_name().to_string_lossy().into_owned();
-        remove_container(settings, &job_id).await;
+        let session = fs::read_to_string(entry.path().join("workspace"))
+            .ok()
+            .filter(|id| is_id(id))
+            .and_then(|id| turn::session_id(&settings.workspace(&id).session()));
         let report = failure(
             &settings.worker_id,
             "The worker on this machine stopped before the job ended",
+            session,
         );
         match cloud.complete(&job_id, &report).await {
             // Kept for the next start: the cloud still shows it as running.
@@ -517,44 +617,58 @@ fn remove_dir(path: &Path) {
     }
 }
 
-async fn remove_container(settings: &Settings, job_id: &str) {
-    let _ = Command::new(&settings.docker)
-        .args(["rm", "-f", &settings.container(job_id)])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await;
+/// Removes the clones of work that nobody continued in time.
+fn forget_old_work(settings: &Settings, shared: &Shared) {
+    let Ok(entries) = fs::read_dir(settings.root.join("workspaces")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let id = entry.file_name().to_string_lossy().into_owned();
+        // Entered, so that no job starts in it while it is removed.
+        let Ok(_busy) = shared.enter(&id) else {
+            continue;
+        };
+        let state = settings.workspace(&id).state();
+        let used = fs::metadata(&state)
+            .or_else(|_| entry.metadata())
+            .and_then(|found| found.modified());
+        if used.is_ok_and(|at| at.elapsed().is_ok_and(|age| age > settings.keep)) {
+            remove_dir(&entry.path());
+        }
+    }
 }
 
-async fn handle(
-    settings: Arc<Settings>,
-    cloud: Arc<Cloud>,
-    repositories: Arc<Mutex<()>>,
-    job: Job,
-) {
+async fn handle(settings: Arc<Settings>, cloud: Arc<Cloud>, shared: Arc<Shared>, job: Job) {
     let job_id = job.coding_job_id.clone();
-    // The ID names a directory and a branch.
-    if job_id.is_empty() || !job_id.chars().all(|c| c.is_ascii_alphanumeric()) {
+    let workspace_id = workspace_id(&job).to_string();
+    if !is_id(&job_id) || !is_id(&workspace_id) {
         eprintln!("Ignored a job with an unexpected ID");
         return;
     }
+    let workspace = settings.workspace(&workspace_id);
     let started_at = chrono::Utc::now().to_rfc3339();
-    let work = tokio::time::timeout(settings.timeout, work(&settings, &repositories, &job));
+    let work = tokio::time::timeout(settings.timeout, work(&settings, &shared, &job));
     let result = tokio::select! {
         result = work => result.unwrap_or_else(|_| {
             Err(anyhow!("Stopped after {} minutes", settings.timeout.as_secs() / 60))
         }),
         _ = cancelled(&cloud, &job_id) => {
-            remove_container(&settings, &job_id).await;
             remove_dir(&settings.job_dir(&job_id));
+            if job.resume_session_id.is_none() && workspace.dir.exists() {
+                remove_dir(&workspace.dir);
+            }
             println!("Cancelled Coding Job {job_id}");
             return;
         }
     };
-    remove_container(&settings, &job_id).await;
+    let session = turn::session_id(&workspace.session());
+    if result.is_err() && session.is_none() && workspace.dir.exists() {
+        // Nothing to continue.
+        remove_dir(&workspace.dir);
+    }
     let mut report = match &result {
         Ok(done) => success(&settings.worker_id, done),
-        Err(error) => failure(&settings.worker_id, &format!("{error:#}")),
+        Err(error) => failure(&settings.worker_id, &format!("{error:#}"), session),
     };
     report["started_at"] = json!(started_at);
     report["completed_at"] = json!(chrono::Utc::now().to_rfc3339());
@@ -605,13 +719,15 @@ fn success(worker_id: &str, done: &Done) -> Value {
     })
 }
 
-fn failure(worker_id: &str, message: &str) -> Value {
+/// `session_id` lets the person continue from where the work stopped.
+fn failure(worker_id: &str, message: &str, session_id: Option<String>) -> Value {
     let message = clip(message, TEXT_BYTES);
     json!({
         "worker_id": worker_id,
         "status": "FAILED",
         "raw_events": [{ "event_type": "error", "payload": { "message": message } }],
         "error_message": message,
+        "session_id": session_id,
     })
 }
 
@@ -626,14 +742,11 @@ fn clip(text: &str, limit: usize) -> String {
     format!("{}…", &text[..end])
 }
 
-/// The repository a job may use. Container settings and environment come
+/// The repository a job may use. Settings and environment come
 /// from this machine's owner on this machine, never from the job.
 fn admit<'a>(settings: &'a Settings, job: &Job) -> Result<&'a str> {
     if job.container_execution.is_some() || !job.environment.is_empty() {
-        bail!("This worker takes no container settings or environment from a job");
-    }
-    if job.resume_session_id.is_some() {
-        bail!("This worker starts each job afresh and cannot resume a session");
+        bail!("This worker takes no settings or environment from a job");
     }
     let requested = job
         .metadata
@@ -648,53 +761,142 @@ fn admit<'a>(settings: &'a Settings, job: &Job) -> Result<&'a str> {
         .ok_or_else(|| anyhow!("This worker is not allowed to work on {requested}"))
 }
 
-async fn work(settings: &Settings, repositories: &Mutex<()>, job: &Job) -> Result<Done> {
+async fn work(settings: &Settings, shared: &Shared, job: &Job) -> Result<Done> {
     let dir = settings.job_dir(&job.coding_job_id);
     fs::create_dir_all(&dir)?;
     let repository = admit(settings, job)?;
-    let checkout = {
-        let _one_fetch = repositories.lock().await;
-        Checkout::prepare(settings, repository, &dir).await?
+    let id = workspace_id(job);
+    let _busy = shared.enter(id)?;
+    fs::write(dir.join("workspace"), id)?;
+    let workspace = settings.workspace(id);
+    let (checkout, mut published) = match &job.resume_session_id {
+        Some(session) => resume(settings, &workspace, repository, session).await?,
+        None => {
+            let _one_fetch = shared.fetching.lock().await;
+            let checkout = Checkout::prepare(settings, repository, &workspace.dir).await?;
+            let published = Published {
+                repository: repository.to_string(),
+                base: checkout.base.clone(),
+                branch: None,
+                pr_url: None,
+            };
+            (checkout, published)
+        }
     };
-    let turn = run_codex(settings, job, &checkout, &dir).await?;
-    let secrets = login_secrets(&settings.codex_login)?;
+    workspace.save(&published)?;
+    fs::create_dir_all(workspace.dir.join("session"))?;
+
+    // Pi may renew the sign-in while it works.
+    let mut secrets = sign_in::secrets(&settings.places.pi_home)?;
+    let key = sign_in::model_key(settings).await?;
+    secrets.extend(key.clone());
+    let turn = turn::run(
+        settings,
+        &job.prompt,
+        &checkout.work,
+        &workspace.session(),
+        key.as_deref(),
+    )
+    .await;
+    secrets.extend(sign_in::secrets(&settings.places.pi_home)?);
+    let turn = match turn {
+        Err(error) if contains_secret(format!("{error:#}").as_bytes(), &secrets) => {
+            bail!("pi failed")
+        }
+        turn => turn?,
+    };
     if contains_secret(turn.answer.as_bytes(), &secrets) {
-        bail!("The answer contained the Codex sign-in, so nothing was published");
+        bail!("The answer contained pi's sign-in, so nothing was published");
     }
-    let mut done = Done {
-        answer: turn.answer,
-        session_id: turn.session_id,
-        events: turn
-            .events
-            .into_iter()
-            .filter(|event| !contains_secret(event.to_string().as_bytes(), &secrets))
-            .collect(),
-        branch: None,
-        pr_url: None,
-    };
     let title = job_title(job);
-    if !checkout
+    if checkout
         .commit(&title, &job.coding_job_id, &secrets, &settings.author)
         .await?
     {
-        return Ok(done);
+        let branch = published
+            .branch
+            .clone()
+            .unwrap_or_else(|| format!("tachyon/{}", id.to_lowercase()));
+        checkout.push(&branch).await?;
+        published.branch = Some(branch);
+        // Recorded first: a follow-up can still open the pull request.
+        workspace.save(&published)?;
     }
-    let branch = format!("tachyon/{}", job.coding_job_id.to_lowercase());
-    checkout.push(&branch).await?;
-    done.pr_url = Some(
-        open_pull_request(
-            settings,
-            &checkout,
-            &branch,
-            &title,
-            job,
-            &done.answer,
-            &dir,
+    if let (Some(branch), None) = (&published.branch, &published.pr_url) {
+        published.pr_url = Some(
+            open_pull_request(settings, &checkout, branch, &title, job, &turn.answer, &dir).await?,
+        );
+        workspace.save(&published)?;
+    }
+    let mut answer = turn.answer;
+    if let Some(url) = &published.pr_url {
+        answer = format!("{answer}\n\nPR: {url}");
+    }
+    let events = turn
+        .events
+        .into_iter()
+        .filter(|event| !contains_secret(event.to_string().as_bytes(), &secrets))
+        .collect();
+    Ok(Done {
+        events: turn::closing(events, &answer),
+        answer,
+        session_id: turn::session_id(&workspace.session()),
+        branch: published.branch,
+        pr_url: published.pr_url,
+    })
+}
+
+/// The clone and conversation of earlier work, if both are still as the
+/// worker left them.
+async fn resume(
+    settings: &Settings,
+    workspace: &Workspace,
+    repository: &str,
+    session: &str,
+) -> Result<(Checkout, Published)> {
+    let published = workspace
+        .load()
+        .filter(|_| turn::session_id(&workspace.session()).as_deref() == Some(session))
+        .ok_or_else(|| {
+            anyhow!(
+                "This work is no longer on the machine (it is kept for {} days); start new work",
+                settings.keep.as_secs() / 86_400
+            )
+        })?;
+    if published.repository != repository {
+        bail!("The work to continue is in {}", published.repository);
+    }
+    let checkout = Checkout {
+        repository: repository.to_string(),
+        url: format!("{}/{repository}.git", settings.git_base),
+        base: published.base.clone(),
+        work: workspace.dir.join("work"),
+        git_dir: workspace.dir.join("host").join(".git"),
+    };
+    if let Some(url) = &published.pr_url {
+        let state = output(
+            Command::new(&settings.gh)
+                .current_dir(&workspace.dir)
+                .args(["pr", "view", url, "--json", "state", "--jq", ".state"]),
         )
-        .await?,
-    );
-    done.branch = Some(branch);
-    Ok(done)
+        .await
+        .context("could not check the pull request")?;
+        if state.trim() != "OPEN" {
+            bail!("{url} is no longer open; start new work");
+        }
+    }
+    if let Some(branch) = &published.branch {
+        let reference = format!("refs/heads/{branch}");
+        let remote =
+            output(with_github_login(&mut git()).args(["ls-remote", &checkout.url, &reference]))
+                .await
+                .context("could not check the branch")?;
+        let ours = output(checkout.git().args(["rev-parse", "HEAD"])).await?;
+        if remote.split_whitespace().next() != Some(ours.trim()) {
+            bail!("{branch} was changed outside this machine; start new work");
+        }
+    }
+    Ok((checkout, published))
 }
 
 fn job_title(job: &Job) -> String {
@@ -707,25 +909,6 @@ fn job_title(job: &Job) -> String {
     clip(line.unwrap_or("Coding Job"), 90)
 }
 
-/// Every long string in the Codex login file.
-fn login_secrets(login: &Path) -> Result<Vec<String>> {
-    fn collect(value: &Value, into: &mut Vec<String>) {
-        match value {
-            Value::String(text) if text.len() >= SECRET_MIN_LEN => into.push(text.clone()),
-            Value::Array(items) => items.iter().for_each(|item| collect(item, into)),
-            Value::Object(fields) => fields.values().for_each(|item| collect(item, into)),
-            _ => {}
-        }
-    }
-    let content = fs::read(login).context("failed to read the Codex login")?;
-    let mut secrets = Vec::new();
-    collect(
-        &serde_json::from_slice(&content).context("the Codex login is not JSON")?,
-        &mut secrets,
-    );
-    Ok(secrets)
-}
-
 fn contains_secret(content: &[u8], secrets: &[String]) -> bool {
     secrets.iter().any(|secret| {
         content
@@ -734,9 +917,9 @@ fn contains_secret(content: &[u8], secrets: &[String]) -> bool {
     })
 }
 
-/// A job's copy of the default branch, twice: `work` is the container's,
-/// with a `.git` it may do anything to; `git_dir` is the host's and never
-/// enters the container.
+/// A job's copy of the default branch, twice: `work` is pi's, with a
+/// `.git` it may do anything to; `git_dir` is the worker's, which pi
+/// cannot write.
 struct Checkout {
     repository: String,
     url: String,
@@ -837,7 +1020,7 @@ impl Checkout {
         for (target, extra) in [(&work, None), (&host, Some("--no-checkout"))] {
             output(
                 git()
-                    // Hard links would let the container write into the cache.
+                    // Hard links would let pi write into the cache.
                     .args(["clone", "--quiet", "--no-hardlinks", "--no-tags"])
                     .args(extra)
                     .arg(&cache)
@@ -864,7 +1047,7 @@ impl Checkout {
         Ok(checkout)
     }
 
-    /// Git on the container's files with the host's own repository.
+    /// Git on pi's files with the worker's own repository.
     fn git(&self) -> Command {
         let mut command = git();
         command
@@ -876,7 +1059,7 @@ impl Checkout {
         command
     }
 
-    /// Commits what the container changed. `false` when it changed nothing.
+    /// Commits what pi changed. `false` when it changed nothing.
     async fn commit(
         &self,
         title: &str,
@@ -884,7 +1067,7 @@ impl Checkout {
         secrets: &[String],
         (name, email): &(String, String),
     ) -> Result<bool> {
-        // `git add` would enter a submodule and read the container's config.
+        // `git add` would enter a submodule and read its config.
         let tree = output(self.git().args(["ls-tree", "-r", "-z", "HEAD"])).await?;
         for path in tree
             .split('\0')
@@ -926,7 +1109,7 @@ impl Checkout {
             if contains_secret(path.as_bytes(), secrets)
                 || contains_secret(&self.staged(path).await?, secrets)
             {
-                bail!("{path} contained the Codex sign-in, so nothing was published ({id})");
+                bail!("{path} contained pi's sign-in, so nothing was published ({id})");
             }
         }
         if !any {
@@ -988,7 +1171,7 @@ async fn open_pull_request(
     fs::write(
         &body,
         format!(
-            "{answer}\n\n---\nWritten by Codex on the requester's own machine \
+            "{answer}\n\n---\nWritten by pi on the requester's own machine \
              (Coding Job `{}`). Review it before merging.\n",
             job.coding_job_id
         ),
@@ -1010,172 +1193,6 @@ async fn open_pull_request(
         .find(|line| line.starts_with("https://"))
         .map(str::to_string)
         .ok_or_else(|| anyhow!("gh did not print the pull request"))
-}
-
-fn docker_args(settings: &Settings, job_id: &str, work: &Path, codex_home: &Path) -> Vec<String> {
-    let mut args: Vec<String> = [
-        "run",
-        "--rm",
-        "--interactive",
-        "--init",
-        "--cap-drop=ALL",
-        "--security-opt=no-new-privileges",
-        "--pids-limit=4096",
-        "--network=bridge",
-        "--workdir=/workspace",
-        "--env=HOME=/tmp",
-        "--env=CODEX_HOME=/codex-home",
-        "--label=tachyon.worker.managed=true",
-    ]
-    .map(String::from)
-    .to_vec();
-    args.extend([
-        format!("--name={}", settings.container(job_id)),
-        format!("--user={}", settings.container_user),
-        format!("--memory={}", settings.memory),
-        format!("--volume={}:/workspace", work.display()),
-        format!("--volume={}:/codex-home", codex_home.display()),
-        // Codex renews the login in place; the rest of ~/.codex stays out.
-        format!(
-            "--volume={}:/codex-home/auth.json",
-            settings.codex_login.display()
-        ),
-    ]);
-    if let Some(cpus) = &settings.cpus {
-        args.push(format!("--cpus={cpus}"));
-    }
-    args.push(settings.image.clone());
-    // Docker is the sandbox: Codex's own needs capabilities dropped above.
-    args.extend(
-        [
-            "codex",
-            "exec",
-            "--json",
-            "--dangerously-bypass-approvals-and-sandbox",
-            "-",
-        ]
-        .map(String::from),
-    );
-    args
-}
-
-#[derive(Debug, Default)]
-struct Turn {
-    answer: String,
-    session_id: Option<String>,
-    error: Option<String>,
-    events: Vec<Value>,
-    bytes: usize,
-}
-
-impl Turn {
-    /// Takes one line of `codex exec --json`.
-    fn read(&mut self, line: &str) {
-        let Ok(event) = serde_json::from_str::<Value>(line) else {
-            return;
-        };
-        let text = |pointer: &str| {
-            event
-                .pointer(pointer)
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        };
-        let kind = text("/type").unwrap_or_default();
-        match kind.as_str() {
-            "thread.started" => self.session_id = text("/thread_id"),
-            "turn.failed" => self.error = text("/error/message"),
-            "turn.completed" => self.error = None,
-            "error" => self.error = text("/message"),
-            "item.completed" if text("/item/type").as_deref() == Some("agent_message") => {
-                self.answer = clip(&text("/item/text").unwrap_or_default(), TEXT_BYTES);
-            }
-            _ => {}
-        }
-        // A partial item is repeated in full when it completes.
-        if matches!(kind.as_str(), "item.started" | "item.updated") || line.len() > EVENT_BYTES / 8
-        {
-            return;
-        }
-        self.events
-            .push(json!({ "event_type": kind, "payload": event }));
-        self.bytes += line.len();
-        while self.events.len() > EVENT_LIMIT || self.bytes > EVENT_BYTES {
-            let dropped = self.events.remove(0);
-            self.bytes = self
-                .bytes
-                .saturating_sub(dropped["payload"].to_string().len());
-        }
-    }
-}
-
-async fn run_codex(
-    settings: &Settings,
-    job: &Job,
-    checkout: &Checkout,
-    dir: &Path,
-) -> Result<Turn> {
-    let codex_home = dir.join("codex-home");
-    fs::create_dir_all(&codex_home)?;
-    // The mount point must exist and belong to the container's user.
-    fs::write(codex_home.join("auth.json"), "")?;
-    let mut child = Command::new(&settings.docker)
-        .args(docker_args(
-            settings,
-            &job.coding_job_id,
-            &checkout.work,
-            &codex_home,
-        ))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .context("failed to start Docker")?;
-    let mut stdin = child.stdin.take().expect("stdin is piped");
-    let mut stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
-    let mut stderr = child.stderr.take().expect("stderr is piped");
-
-    let write = async {
-        // The container may exit before it reads everything.
-        let _ = stdin.write_all(job.prompt.as_bytes()).await;
-        drop(stdin);
-    };
-    let read = async {
-        let mut turn = Turn::default();
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            if stdout.read_until(b'\n', &mut line).await? == 0 {
-                return Ok::<_, std::io::Error>(turn);
-            }
-            turn.read(&String::from_utf8_lossy(&line));
-        }
-    };
-    let complain = async {
-        let mut tail = Vec::new();
-        let mut chunk = [0_u8; 8192];
-        while let Ok(read) = stderr.read(&mut chunk).await {
-            if read == 0 {
-                break;
-            }
-            tail.extend_from_slice(&chunk[..read]);
-            let extra = tail.len().saturating_sub(4096);
-            tail.drain(..extra);
-        }
-        String::from_utf8_lossy(&tail).trim().to_string()
-    };
-    let (_, turn, stderr) = tokio::join!(write, read, complain);
-    let turn = turn.context("failed to read Codex")?;
-    let status = child.wait().await?;
-    if !status.success() || turn.error.is_some() {
-        let secrets = login_secrets(&settings.codex_login)?;
-        let reason = turn.error.unwrap_or(stderr);
-        if contains_secret(reason.as_bytes(), &secrets) {
-            bail!("Codex failed");
-        }
-        bail!("Codex failed: {reason}");
-    }
-    Ok(turn)
 }
 
 fn launch_agent_path() -> Result<PathBuf> {
@@ -1255,10 +1272,6 @@ fn run_arguments(args: &RunArgs, tenant_id: &str, profile: &str) -> Vec<String> 
         "worker",
         "own",
         "run",
-        "--image",
-        &args.image,
-        "--memory",
-        &args.memory,
     ]
     .map(String::from)
     .to_vec();
@@ -1268,8 +1281,15 @@ fn run_arguments(args: &RunArgs, tenant_id: &str, profile: &str) -> Vec<String> 
         "--worker-id".into(),
         own_worker_id(args.worker_id.as_deref()),
     ]);
-    if let Some(cpus) = &args.cpus {
-        arguments.extend(["--cpus".into(), cpus.clone()]);
+    arguments.extend(["--keep-days".into(), args.keep_days.to_string()]);
+    for (name, value) in [("--provider", &args.provider), ("--model", &args.model)] {
+        if let Some(value) = value {
+            arguments.extend([name.to_string(), value.clone()]);
+        }
+    }
+    for path in &args.writable {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.clone());
+        arguments.extend(["--allow-write".into(), path.display().to_string()]);
     }
     for repository in &args.repositories {
         arguments.extend(["--repo".into(), repository.clone()]);
