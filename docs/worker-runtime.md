@@ -38,8 +38,8 @@ yourself created for this worker, and nobody else in the company can send it
 one. It uses your own sign-in, so no service account or API key is made. The
 company must have the feature (`aip.own_worker`) switched on.
 
-It needs Docker, `gh auth login`, and a Codex sign-in kept in
-`~/.codex/auth.json`.
+It needs Docker, `gh auth login`, a git name and email, and a Codex sign-in
+kept in `~/.codex/auth.json`.
 
 ```sh
 # Run while the shell is open

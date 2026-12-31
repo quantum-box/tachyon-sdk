@@ -85,6 +85,7 @@ cd "$work"
             root: at("state"),
             codex_login: at("auth.json"),
             git_base: at("github").display().to_string(),
+            author: ("Test".into(), "t@example.com".into()),
             docker: bin,
             gh,
         };
@@ -93,8 +94,6 @@ cd "$work"
     }
 
     async fn work(&self, job: &Job) -> Result<Done> {
-        // The commit needs an author, which a real machine configures.
-        env::set_var("EMAIL", "t@example.com");
         work(&self.settings, &Mutex::new(()), job).await
     }
 

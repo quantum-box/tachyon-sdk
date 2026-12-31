@@ -187,6 +187,8 @@ struct Settings {
     /// The person's own Codex sign-in.
     codex_login: PathBuf,
     git_base: String,
+    /// Name and email of the commits.
+    author: (String, String),
     docker: PathBuf,
     gh: PathBuf,
 }
@@ -216,6 +218,7 @@ impl Settings {
             container_user: host_container_user()?,
             codex_login: codex_home.join("auth.json"),
             git_base: GITHUB.to_string(),
+            author: (git_identity("user.name")?, git_identity("user.email")?),
             docker: "docker".into(),
             gh: "gh".into(),
         })
@@ -228,6 +231,19 @@ impl Settings {
     fn container(&self, job_id: &str) -> String {
         format!("tachyon-own-{}", job_id.to_lowercase())
     }
+}
+
+/// Asked at the start: without it a job would fail only after it ran.
+fn git_identity(key: &str) -> Result<String> {
+    let found = std::process::Command::new("git")
+        .args(["config", "--global", "--includes", key])
+        .output()
+        .context("git is not installed")?;
+    let value = String::from_utf8_lossy(&found.stdout).trim().to_string();
+    if value.is_empty() {
+        bail!("git {key} is not set; run `git config --global {key} \"...\"`");
+    }
+    Ok(value)
 }
 
 /// The API as the signed-in person. The access token expires while the
@@ -658,7 +674,7 @@ async fn work(settings: &Settings, repositories: &Mutex<()>, job: &Job) -> Resul
     };
     let title = job_title(job);
     if !checkout
-        .commit(&title, &job.coding_job_id, &secrets)
+        .commit(&title, &job.coding_job_id, &secrets, &settings.author)
         .await?
     {
         return Ok(done);
@@ -861,7 +877,13 @@ impl Checkout {
     }
 
     /// Commits what the container changed. `false` when it changed nothing.
-    async fn commit(&self, title: &str, job_id: &str, secrets: &[String]) -> Result<bool> {
+    async fn commit(
+        &self,
+        title: &str,
+        job_id: &str,
+        secrets: &[String],
+        (name, email): &(String, String),
+    ) -> Result<bool> {
         // `git add` would enter a submodule and read the container's config.
         let tree = output(self.git().args(["ls-tree", "-r", "-z", "HEAD"])).await?;
         for path in tree
@@ -912,6 +934,10 @@ impl Checkout {
         }
         output(
             self.git()
+                .arg("-c")
+                .arg(format!("user.name={name}"))
+                .arg("-c")
+                .arg(format!("user.email={email}"))
                 .args(["commit", "--quiet", "--no-verify", "-m", title, "-m"])
                 .arg(format!("Tachyon-Coding-Job: {job_id}")),
         )
