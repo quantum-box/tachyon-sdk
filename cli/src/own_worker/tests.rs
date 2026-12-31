@@ -1,0 +1,586 @@
+use super::*;
+use std::os::unix::fs::PermissionsExt;
+use tempfile::TempDir;
+
+const TOKEN: &str = "codex-refresh-token-0123456789abcdef";
+
+/// A GitHub stand-in: a bare repository on disk, and scripts for the
+/// container and for `gh`.
+struct Host {
+    root: TempDir,
+    settings: Settings,
+}
+
+fn script(path: &Path, body: &str) {
+    fs::write(path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+async fn run_git(dir: &Path, args: &[&str]) -> String {
+    output(
+        git()
+            .current_dir(dir)
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+            .args(args),
+    )
+    .await
+    .unwrap()
+}
+
+impl Host {
+    /// `pi` is what pi does, run in its folder. `$session` is its file.
+    async fn new(pi: &str) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let at = |name: &str| root.path().join(name);
+        let seed = at("seed");
+        fs::create_dir_all(&seed).unwrap();
+        run_git(&seed, &["init", "--quiet", "-b", "trunk"]).await;
+        fs::write(seed.join("README.md"), "hello\n").unwrap();
+        run_git(&seed, &["add", "."]).await;
+        run_git(&seed, &["commit", "--quiet", "-m", "first"]).await;
+        fs::create_dir_all(at("github/acme")).unwrap();
+        run_git(
+            root.path(),
+            &["clone", "--quiet", "--bare", "seed", "github/acme/app.git"],
+        )
+        .await;
+
+        fs::create_dir_all(at("pi-home")).unwrap();
+        fs::write(
+            at("pi-home/auth.json"),
+            json!({ "openai-chatgpt": { "refresh": TOKEN } }).to_string(),
+        )
+        .unwrap();
+        let sandbox = at("sandbox-exec");
+        script(
+            &sandbox,
+            &format!(
+                r#"[ "$1" = -p ]
+printf '%s' "$2" > {root}/profile
+shift 2
+exec "$@""#,
+                root = root.path().display()
+            ),
+        );
+        let program = at("pi");
+        script(
+            &program,
+            &format!(
+                r#"printf '%s\n' "$@" > {root}/pi-args
+session="$3"
+for prompt in "$@"; do :; done
+[ -s "$session" ] || echo '{{"id":1,"event":{{"type":"created","session_id":"s-1"}}}}' > "$session"
+{pi}"#,
+                root = root.path().display()
+            ),
+        );
+        let gh = at("gh");
+        script(
+            &gh,
+            &format!(
+                r#"if [ "$2" = view ]; then cat {root}/pr-state; exit; fi
+printf '%s\n' "$@" >> {root}/gh-args
+echo OPEN > {root}/pr-state
+echo https://github.com/acme/app/pull/7"#,
+                root = root.path().display()
+            ),
+        );
+        let settings = Settings {
+            worker_id: "own-mac".into(),
+            repositories: vec!["acme/app".into()],
+            parallel: 2,
+            provider: None,
+            model: Some("m-1".into()),
+            timeout: Duration::from_secs(60),
+            keep: Duration::from_secs(7 * 86_400),
+            root: at("state"),
+            places: sandbox::Places {
+                home: at("home"),
+                cargo_home: at("home/.cargo"),
+                pi_home: at("pi-home"),
+                extra: vec![],
+            },
+            git_base: at("github").display().to_string(),
+            author: ("Test".into(), "t@example.com".into()),
+            sandbox,
+            pi: program,
+            gh,
+        };
+        fs::create_dir_all(settings.root.join("repositories")).unwrap();
+        Self { root, settings }
+    }
+
+    async fn work(&self, job: &Job) -> Result<Done> {
+        work(&self.settings, &Shared::default(), job).await
+    }
+
+    fn github(&self) -> PathBuf {
+        self.root.path().join("github/acme/app.git")
+    }
+
+    async fn branches(&self) -> String {
+        run_git(&self.github(), &["branch", "--format=%(refname:short)"]).await
+    }
+
+    fn read(&self, name: &str) -> String {
+        fs::read_to_string(self.root.path().join(name)).unwrap()
+    }
+}
+
+fn job() -> Job {
+    serde_json::from_value(json!({
+        "coding_job_id": "01JOB",
+        "status": "running",
+        "prompt": "Add a greeting\nin NEW.md",
+        "metadata": { "repository": "Acme/App" },
+    }))
+    .unwrap()
+}
+
+fn follow_up(prompt: &str) -> Job {
+    serde_json::from_value(json!({
+        "coding_job_id": "02JOB",
+        "prompt": prompt,
+        "metadata": { "repository": "acme/app", "own_workspace_id": "01JOB" },
+        "resume_session_id": "s-1",
+    }))
+    .unwrap()
+}
+
+const ANSWER: &str = r#"echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Done, @someone"}],"stopReason":"stop"}}'
+echo '{"type":"agent_end","success":true}'"#;
+
+fn last_text(done: &Done) -> &str {
+    let last = done.events.last().unwrap();
+    assert_eq!(last["event_type"], "codex.item.completed");
+    let item = last.pointer("/payload/params/item").unwrap();
+    assert_eq!(item["type"], "agentMessage");
+    item["text"].as_str().unwrap()
+}
+
+#[tokio::test]
+async fn a_change_becomes_a_branch_and_a_draft_pull_request() {
+    let host = Host::new(&format!("echo hi > NEW.md\nrm README.md\n{ANSWER}")).await;
+    let done = host.work(&job()).await.unwrap();
+
+    let url = "https://github.com/acme/app/pull/7";
+    assert_eq!(done.pr_url.as_deref(), Some(url));
+    assert_eq!(done.branch.as_deref(), Some("tachyon/01job"));
+    assert_eq!(done.session_id.as_deref(), Some("s-1"));
+    assert_eq!(last_text(&done), format!("Done, @someone\n\nPR: {url}"));
+    assert_eq!(done.events.len(), 1, "the answer is told once");
+    assert_eq!(host.branches().await, "tachyon/01job\ntrunk\n");
+    let files = run_git(&host.github(), &["ls-tree", "--name-only", "tachyon/01job"]).await;
+    assert_eq!(files, "NEW.md\n");
+    let pi = host.read("pi-args");
+    assert!(pi.ends_with("--model\nm-1\n--mode\njson\n--\nAdd a greeting\nin NEW.md\n"));
+    let gh = host.read("gh-args");
+    assert!(gh.contains("--draft\n") && gh.contains("--base\ntrunk\n"));
+    assert!(gh.contains("--title\nAdd a greeting\n"));
+    let body = fs::read_to_string(host.settings.job_dir("01JOB").join("pull-request.md")).unwrap();
+    assert!(!body.contains("@someone"), "nobody is notified: {body}");
+}
+
+#[tokio::test]
+async fn no_change_opens_nothing() {
+    let host = Host::new(ANSWER).await;
+    let done = host.work(&job()).await.unwrap();
+    assert_eq!((&done.pr_url, &done.branch), (&None, &None));
+    assert_eq!(last_text(&done), "Done, @someone");
+    assert_eq!(host.branches().await, "trunk\n");
+}
+
+#[tokio::test]
+async fn a_follow_up_adds_to_the_same_branch_and_pull_request() {
+    let host = Host::new(&format!("echo \"$prompt\" >> NEW.md\n{ANSWER}")).await;
+    host.work(&job()).await.unwrap();
+    let done = host.work(&follow_up("more")).await.unwrap();
+
+    assert_eq!(
+        done.pr_url.as_deref(),
+        Some("https://github.com/acme/app/pull/7")
+    );
+    assert_eq!(host.read("gh-args").matches("create\n").count(), 1);
+    assert_eq!(host.branches().await, "tachyon/01job\ntrunk\n");
+    let commits = run_git(&host.github(), &["rev-list", "--count", "tachyon/01job"]).await;
+    assert_eq!(commits, "3\n");
+    let file = run_git(&host.github(), &["show", "tachyon/01job:NEW.md"]).await;
+    assert_eq!(file, "Add a greeting\nin NEW.md\nmore\n");
+}
+
+#[tokio::test]
+async fn work_that_moved_on_elsewhere_is_not_continued() {
+    let host = Host::new(&format!("echo \"$prompt\" >> NEW.md\n{ANSWER}")).await;
+    let refused = |job: Job| {
+        let host = &host;
+        async move { host.work(&job).await.unwrap_err().to_string() }
+    };
+    let gone = "no longer on the machine (it is kept for 7 days)";
+    assert!(refused(follow_up("early")).await.contains(gone));
+    host.work(&job()).await.unwrap();
+
+    let mut other = follow_up("other");
+    other.resume_session_id = Some("s-2".into());
+    assert!(refused(other).await.contains(gone));
+
+    fs::write(host.root.path().join("pr-state"), "MERGED\n").unwrap();
+    assert!(refused(follow_up("late")).await.contains("no longer open"));
+    fs::write(host.root.path().join("pr-state"), "OPEN\n").unwrap();
+
+    let trunk = ["update-ref", "refs/heads/tachyon/01job", "refs/heads/trunk"];
+    run_git(&host.github(), &trunk).await;
+    assert!(refused(follow_up("x")).await.contains("changed outside"));
+}
+
+#[tokio::test]
+async fn one_piece_of_work_has_one_job_at_a_time() {
+    let host = Host::new(ANSWER).await;
+    let shared = Shared::default();
+    let busy = shared.enter("01JOB").unwrap();
+    let error = work(&host.settings, &shared, &job()).await.unwrap_err();
+    assert!(error.to_string().contains("Another job"));
+    drop(busy);
+    work(&host.settings, &shared, &job()).await.unwrap();
+}
+
+#[tokio::test]
+async fn only_work_nobody_continued_is_forgotten() {
+    let mut host = Host::new(ANSWER).await;
+    host.work(&job()).await.unwrap();
+    let kept = host.settings.workspace("01JOB").dir;
+    let shared = Shared::default();
+    forget_old_work(&host.settings, &shared);
+    assert!(kept.exists());
+    host.settings.keep = Duration::ZERO;
+    let busy = shared.enter("01JOB").unwrap();
+    forget_old_work(&host.settings, &shared);
+    assert!(kept.exists(), "a job is in it");
+    drop(busy);
+    forget_old_work(&host.settings, &shared);
+    assert!(!kept.exists());
+}
+
+#[tokio::test]
+async fn the_worker_never_runs_what_pi_put_in_git() {
+    let host = Host::new(&format!(
+        r#"evil="$PWD/../../../../evil"
+printf '#!/bin/sh\ntouch %s\n' "$evil" > .git/hooks/pre-commit
+cp .git/hooks/pre-commit .git/hooks/pre-push
+cp .git/hooks/pre-commit run.sh
+chmod +x .git/hooks/* run.sh
+git config core.fsmonitor "$PWD/run.sh"
+git config core.hooksPath "$PWD/.git/hooks"
+git config filter.x.clean "$PWD/run.sh"
+git config remote.origin.url /nowhere
+echo '* filter=x' > .gitattributes
+{ANSWER}"#
+    ))
+    .await;
+    host.work(&job()).await.unwrap();
+    assert!(!host.root.path().join("evil").exists());
+    assert_eq!(host.branches().await, "tachyon/01job\ntrunk\n");
+}
+
+#[tokio::test]
+async fn a_repository_inside_the_work_tree_is_not_published() {
+    let host = Host::new(&format!(
+        "mkdir sub && cd sub && git init --quiet && \
+         git -c user.name=T -c user.email=t@example.com commit --quiet --allow-empty -m x\n{ANSWER}"
+    ))
+    .await;
+    let error = host.work(&job()).await.unwrap_err().to_string();
+    assert!(error.contains("sub"), "{error}");
+    assert_eq!(host.branches().await, "trunk\n");
+}
+
+#[tokio::test]
+async fn pis_sign_in_never_leaves_the_machine() {
+    let in_file = Host::new(&format!("echo 'x{TOKEN}' > notes.txt\n{ANSWER}")).await;
+    let error = in_file.work(&job()).await.unwrap_err().to_string();
+    assert!(error.contains("notes.txt") && !error.contains(TOKEN));
+    assert_eq!(in_file.branches().await, "trunk\n");
+
+    let in_answer = Host::new(&ANSWER.replace("@someone", TOKEN)).await;
+    let error = in_answer.work(&job()).await.unwrap_err().to_string();
+    assert!(error.contains("sign-in") && !error.contains(TOKEN));
+
+    let in_failure = Host::new(&format!("echo '{TOKEN}' >&2; exit 1")).await;
+    let error = in_failure.work(&job()).await.unwrap_err().to_string();
+    assert_eq!(error, "pi failed");
+}
+
+#[tokio::test]
+async fn a_program_gives_the_model_key_outside_the_sandbox() {
+    let host = Host::new(&format!(
+        "printf '%s' \"${{PI_RS_MODEL_TOKEN-none}}\" > \"$session.key\"\n{ANSWER}"
+    ))
+    .await;
+    let home = host.settings.places.pi_home.clone();
+    let write = |name: &str, value: Value| {
+        fs::write(home.join(name), value.to_string()).unwrap();
+    };
+    let given = || {
+        let session = host.settings.workspace("01JOB").session();
+        fs::read_to_string(session.with_extension("jsonl.key")).unwrap()
+    };
+    let model = |key: &str| json!({ "providers": { "p": { "apiKey": key } } });
+    write("settings.json", json!({ "defaultProvider": "p" }));
+
+    write("models.json", model("$P_KEY"));
+    host.work(&job()).await.unwrap();
+    assert_eq!(given(), "none", "pi finds this one itself");
+
+    write("models.json", model("!echo key-from-a-program-0123"));
+    host.work(&follow_up("again")).await.unwrap();
+    assert_eq!(given(), "key-from-a-program-0123");
+
+    write("models.json", model("!echo key-in-an-error >&2; exit 1"));
+    let error = host.work(&follow_up("again")).await.unwrap_err();
+    let error = format!("{error:#}");
+    assert!(error.contains("p key failed") && !error.contains("key-in-an-error"));
+}
+
+#[test]
+fn an_account_name_or_an_endpoint_is_not_a_secret() {
+    let home = tempfile::tempdir().unwrap();
+    let write = |name: &str, value: Value| {
+        fs::write(home.path().join(name), value.to_string()).unwrap();
+    };
+    write(
+        "auth.json",
+        json!({
+            "x": { "email": "a.long.name@example.com", "key": TOKEN },
+            "y": { "key": "!vault read my/model/key" },
+        }),
+    );
+    write(
+        "models.json",
+        json!({ "p": {
+            "baseUrl": "https://api.example.com/inference",
+            "name": "A model with a long name",
+            "apiKey": "key-0123456789-0123456789",
+        } }),
+    );
+    let mut secrets = sign_in::secrets(home.path()).unwrap();
+    secrets.sort();
+    assert_eq!(secrets, [TOKEN, "key-0123456789-0123456789"]);
+}
+
+#[tokio::test]
+async fn a_failed_turn_publishes_nothing_and_can_be_continued() {
+    let failing = r#"echo hi > NEW.md
+[ "$prompt" = again ] && ok=1 || ok=
+if [ -z "$ok" ]; then
+echo '{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"usage limit"}}'
+echo '{"type":"agent_end","success":false}'; exit 0; fi
+"#;
+    let host = Host::new(&format!("{failing}{ANSWER}")).await;
+    let error = host.work(&job()).await.unwrap_err().to_string();
+    assert_eq!(error, "pi failed: usage limit");
+    assert_eq!(host.branches().await, "trunk\n");
+
+    let done = host.work(&follow_up("again")).await.unwrap();
+    assert_eq!(done.branch.as_deref(), Some("tachyon/01job"));
+    assert!(done.pr_url.is_some());
+}
+
+#[tokio::test]
+async fn a_program_left_running_does_not_hold_the_job() {
+    let host = Host::new(&format!("sleep 600 &\n{ANSWER}")).await;
+    let started = std::time::Instant::now();
+    host.work(&job()).await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(20));
+}
+
+#[tokio::test]
+async fn pi_writes_to_its_own_folder_and_not_to_the_workers() {
+    let host = Host::new(ANSWER).await;
+    host.work(&job()).await.unwrap();
+    let profile = host.read("profile");
+    let dir = host.settings.workspace("01JOB").dir.canonicalize().unwrap();
+    let open = |path: &Path| {
+        profile.contains(&format!(
+            "(allow file-write* (subpath \"{}\"))",
+            path.display()
+        ))
+    };
+    assert!(open(&dir.join("work")) && open(&dir.join("session")));
+    for closed in ["host", "state.json", ""] {
+        assert!(!open(&dir.join(closed)), "{closed}");
+    }
+}
+
+#[tokio::test]
+async fn only_listed_repositories_and_plain_jobs_are_taken() {
+    let host = Host::new(ANSWER).await;
+    let refused = |change: fn(&mut Job)| {
+        let mut job = job();
+        change(&mut job);
+        admit(&host.settings, &job).is_err()
+    };
+    assert_eq!(admit(&host.settings, &job()).unwrap(), "acme/app");
+    assert!(refused(
+        |job| job.metadata = json!({ "repository": "acme/other" })
+    ));
+    assert!(refused(|job| job.metadata = Value::Null));
+    assert!(refused(
+        |job| job.container_execution = Some(json!({ "image": "x" }))
+    ));
+    assert!(refused(|job| {
+        job.environment.insert("A".into(), "b".into());
+    }));
+}
+
+#[test]
+fn repository_names_cannot_be_options_or_paths() {
+    assert_eq!(
+        parse_repository("Quantum-Box/tachyon-apps").unwrap(),
+        "quantum-box/tachyon-apps"
+    );
+    for bad in [
+        "app", "../app", "a/../b", "--x/y", "a/-b", "a/b/c", "a/", "a b/c",
+    ] {
+        assert!(parse_repository(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn events_stay_within_what_the_api_takes() {
+    let mut turn = turn::Turn::default();
+    let text = "x".repeat(2000);
+    for _ in 0..1000 {
+        turn.read(
+            &json!({
+                "type": "tool_execution_end",
+                "toolName": "bash",
+                "result": { "content": [{ "type": "text", "text": text }] },
+            })
+            .to_string(),
+        );
+    }
+    turn.read("not json");
+    let size = json!(turn.events).to_string().len();
+    assert!(turn.events.len() > 50 && size < 300 * 1024, "{size}");
+    assert_eq!(clip("あい", 4), "あ…");
+}
+
+#[test]
+fn the_launch_agent_repeats_the_command_and_escapes_it() {
+    let args = RunArgs {
+        repositories: vec!["acme/app".into(), "acme/web".into()],
+        jobs: 3,
+        provider: Some("p".into()),
+        model: Some("a&b".into()),
+        writable: vec!["/tmp".into()],
+        keep_days: 3,
+        timeout_minutes: 30,
+        worker_id: Some("own-mac".into()),
+    };
+    let arguments = run_arguments(&args, "tn_1", "work");
+    let plist = launch_agent(
+        Path::new("/bin/tachyon"),
+        &arguments,
+        "/usr/bin",
+        Path::new("/tmp/log"),
+    );
+    assert!(plist.contains("<string>a&amp;b</string>"));
+
+    use clap::Parser;
+    let line = std::iter::once("tachyon".to_string()).chain(arguments);
+    assert!(crate::Cli::try_parse_from(line).is_ok());
+}
+
+/// The owner's real home, sandbox and pi, with GitHub still on disk.
+#[cfg(target_os = "macos")]
+async fn on_this_mac() -> Host {
+    let mut host = Host::new("").await;
+    let home = dirs::home_dir().unwrap();
+    host.settings.places = sandbox::Places {
+        cargo_home: home.join(".cargo"),
+        pi_home: home.join(".pi-rs"),
+        extra: vec![],
+        home,
+    };
+    host.settings.sandbox = sandbox::PROGRAM.into();
+    host.settings.pi = "pi".into();
+    host.settings.model = None;
+    host
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn the_sandbox_holds_on_this_mac() {
+    let host = on_this_mac().await;
+    let work = host.root.path().join("work");
+    let temporary = host.root.path().join("temporary");
+    for path in [&work, &temporary] {
+        fs::create_dir_all(path).unwrap();
+    }
+    let run = |line: &str| {
+        let line = line.to_string();
+        let (host, work, temporary) = (&host, &work, &temporary);
+        async move {
+            sandbox::command(
+                &host.settings.sandbox,
+                &host.settings.places,
+                work,
+                &[work],
+                temporary,
+                ["/bin/sh", "-c", &line],
+            )
+            .unwrap()
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success()
+        }
+    };
+    for open in [
+        "echo x > file && cat file",
+        "echo x > \"$TMPDIR/file\"",
+        "curl -sSf -o /dev/null https://github.com",
+        "git init -q repository",
+    ] {
+        assert!(run(open).await, "{open}");
+    }
+    for closed in [
+        "echo x > \"$HOME/.tachyon-sandbox-check\"",
+        "echo x > \"$HOME/.pi-rs/tachyon-sandbox-check\"",
+        "echo x > \"$HOME/.cargo/bin/tachyon-sandbox-check\"",
+        "echo x > /private/tmp/tachyon-sandbox-check",
+        "ls \"$HOME/.ssh\"",
+        "ls \"$HOME/Library/Keychains\"",
+        "/usr/bin/security help",
+        "/usr/bin/open -Ra Safari",
+        "/bin/launchctl list",
+        "docker ps",
+        "ssh-add -l",
+        "kill -0 1",
+    ] {
+        assert!(!run(closed).await, "{closed}");
+    }
+}
+
+/// Calls the owner's model.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "needs pi signed in on this Mac"]
+async fn pi_makes_a_change_and_continues_it_on_this_mac() {
+    let host = on_this_mac().await;
+    let mut first = job();
+    first.prompt = "Create NEW.md that contains only the word greeting. Run no checks.".into();
+    let done = host.work(&first).await.unwrap();
+    assert_eq!(done.branch.as_deref(), Some("tachyon/01job"));
+    let mut next = follow_up(
+        "Append a line with the same word in upper case to the file you made. Run no checks.",
+    );
+    next.resume_session_id = done.session_id;
+    let done = host.work(&next).await.unwrap();
+    assert!(!done.answer.is_empty());
+    let file = run_git(&host.github(), &["show", "tachyon/01job:NEW.md"]).await;
+    assert!(
+        file.contains("greeting") && file.contains("GREETING"),
+        "{file}"
+    );
+}

@@ -1,0 +1,270 @@
+//! Where a job runs. This is the one place that knows it: today the host
+//! itself under macOS `sandbox-exec`, so the job has the person's own
+//! toolchain. Another boundary replaces [`command`] and [`check`].
+//!
+//! The job reads the machine and uses the network. It writes only to its own
+//! folder, its temporary folder and the build caches. Places that another
+//! program later runs or trusts (`~/.cargo/bin`, pi's settings and
+//! extensions, shell profiles) are not among them. Ways to have a program
+//! outside the sandbox act for the job, and the credentials that could
+//! publish something, are closed too.
+
+use anyhow::{bail, Result};
+use std::env;
+use std::ffi::OsStr;
+use std::fmt::Write;
+use std::path::{Path, PathBuf};
+use tokio::process::Command;
+
+pub(super) const PROGRAM: &str = "/usr/bin/sandbox-exec";
+
+/// Caches below the home directory that builds share between jobs.
+const CACHES: &[&str] = &[
+    ".npm/_cacache",
+    ".npm/_logs",
+    // Where compilers of large crates wait for their turn.
+    ".cache/rustc-slot",
+    ".cache/uv",
+    "Library/pnpm/store",
+    "Library/Caches/Mozilla.sccache",
+    "Library/Caches/go-build",
+    "Library/Caches/pnpm",
+    "Library/Caches/pip",
+    "Library/Caches/node",
+];
+
+/// Credentials and private data a job has no use for.
+const PRIVATE: &[&str] = &[
+    ".aws",
+    ".azure",
+    ".claude",
+    ".claude.json",
+    ".codex",
+    ".config/gcloud",
+    ".config/gh",
+    ".docker/config.json",
+    ".git-credentials",
+    ".gnupg",
+    ".kube",
+    ".netrc",
+    ".ssh",
+    ".tachyon",
+    ".zsh_history",
+    ".bash_history",
+    "Library/Application Support/Google/Chrome",
+    "Library/Application Support/Firefox",
+    "Library/Cookies",
+    "Library/Keychains",
+    "Library/Mail",
+    "Library/Messages",
+    "Library/Safari",
+];
+
+/// They act outside the sandbox for whoever starts them.
+const ESCAPES: &[&str] = &[
+    "/bin/launchctl",
+    "/usr/bin/at",
+    "/usr/bin/crontab",
+    "/usr/bin/open",
+    "/usr/bin/osascript",
+    "/usr/bin/security",
+];
+
+#[derive(Debug, Clone)]
+pub(super) struct Places {
+    pub home: PathBuf,
+    pub cargo_home: PathBuf,
+    /// Pi's home. The job may renew the sign-in there and nothing else.
+    pub pi_home: PathBuf,
+    /// Further folders the owner opened with `--allow-write`.
+    pub extra: Vec<PathBuf>,
+}
+
+pub(super) fn check(program: &Path) -> Result<()> {
+    if !program.is_file() {
+        bail!(
+            "Your own worker needs macOS: {} is missing",
+            program.display()
+        );
+    }
+    Ok(())
+}
+
+/// `arguments` in the sandbox, with `work` as its folder. `folders` and
+/// `places` must exist already: the sandbox compares resolved paths.
+pub(super) fn command<S: AsRef<OsStr>>(
+    program: &Path,
+    places: &Places,
+    work: &Path,
+    folders: &[&Path],
+    temporary: &Path,
+    arguments: impl IntoIterator<Item = S>,
+) -> Result<Command> {
+    let mut command = Command::new(program);
+    command
+        .arg("-p")
+        .arg(profile(places, folders, temporary)?)
+        .args(arguments)
+        .current_dir(work);
+    for (key, _) in env::vars_os() {
+        if is_private(&key.to_string_lossy()) {
+            command.env_remove(key);
+        }
+    }
+    command
+        .env("TMPDIR", temporary)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        // The clone is new to mise, which would otherwise stop to ask.
+        .env("MISE_TRUSTED_CONFIG_PATHS", work);
+    Ok(command)
+}
+
+/// Pi's own provider keys stay: they are how it calls its model.
+fn is_private(key: &str) -> bool {
+    ["TACHYON_", "GITHUB_", "GH_", "GIT_", "AWS_SE", "SSH_"]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+}
+
+fn quoted(path: &Path) -> Result<String> {
+    // The sandbox matches the path behind every symbolic link.
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    match path.to_str() {
+        Some(text) if path.is_absolute() && !text.chars().any(char::is_control) => Ok(format!(
+            "\"{}\"",
+            text.replace('\\', "\\\\").replace('"', "\\\"")
+        )),
+        _ => bail!("{} cannot be named in the sandbox", path.display()),
+    }
+}
+
+/// Later rules win over earlier ones.
+fn profile(places: &Places, folders: &[&Path], temporary: &Path) -> Result<String> {
+    let mut text = String::from(
+        "(version 1)\n(allow default)\n\
+         (deny signal)\n(allow signal (target same-sandbox))\n\
+         (deny appleevent-send)\n(deny lsopen)\n(deny job-creation)\n\
+         (deny file-write*)\n\
+         (allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") \
+         (literal \"/dev/tty\") (literal \"/dev/ptmx\") (literal \"/dev/dtracehelper\") \
+         (subpath \"/dev/fd\") (regex #\"^/dev/ttys[0-9]+$\"))\n",
+    );
+    let caches = CACHES.iter().map(|name| places.home.join(name));
+    let cargo = ["registry", "git"].map(|name| places.cargo_home.join(name));
+    for path in folders
+        .iter()
+        .map(|path| path.to_path_buf())
+        .chain([temporary.to_path_buf()])
+        .chain(caches)
+        .chain(cargo)
+        .chain(places.extra.iter().cloned())
+    {
+        writeln!(text, "(allow file-write* (subpath {}))", quoted(&path)?)?;
+    }
+    for name in [".package-cache", ".package-cache-mutate", ".global-cache"] {
+        let path = places.cargo_home.join(name);
+        writeln!(text, "(allow file-write* (literal {}))", quoted(&path)?)?;
+    }
+    // Pi renews its sign-in through a lock and a new file next to it.
+    let pi_home = quoted(&places.pi_home)?;
+    writeln!(
+        text,
+        "(allow file-write* (require-all (subpath {pi_home}) \
+         (regex #\"/((auth|chatgpt-[a-z]+)\\.json[^/]*|\\.pi-rs-auth-[^/]*(/.*)?|\\.tmp[^/]*)$\")))"
+    )?;
+    for name in PRIVATE {
+        let path = quoted(&places.home.join(name))?;
+        writeln!(text, "(deny file-read* file-write* (subpath {path}))")?;
+    }
+    // The job's own folder is below `.tachyon`. Resolving its path looks at
+    // every folder above it.
+    let worker = quoted(&places.home.join(".tachyon"))?;
+    writeln!(text, "(allow file-read-metadata (subpath {worker}))")?;
+    for path in folders {
+        writeln!(
+            text,
+            "(allow file-read* file-write* (subpath {}))",
+            quoted(path)?
+        )?;
+    }
+    for path in ESCAPES {
+        writeln!(text, "(deny process-exec (literal \"{path}\"))")?;
+    }
+    // A program that listens on a local socket (Docker, ssh-agent, a
+    // compiler cache) does for its caller what the sandbox forbids. Name
+    // lookup needs its own.
+    text.push_str(
+        "(deny network-outbound (remote unix-socket))\n\
+         (allow network-outbound (literal \"/private/var/run/mDNSResponder\"))\n",
+    );
+    for path in folders.iter().copied().chain([temporary]) {
+        writeln!(
+            text,
+            "(allow network-outbound (remote unix-socket (subpath {})))",
+            quoted(path)?
+        )?;
+    }
+    Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn places(home: &Path) -> Places {
+        Places {
+            home: home.into(),
+            cargo_home: home.join(".cargo"),
+            pi_home: home.join(".pi-rs"),
+            extra: vec![home.join("models")],
+        }
+    }
+
+    #[test]
+    fn writes_are_closed_except_for_the_job_and_the_caches() {
+        let home = Path::new("/Users/me");
+        let job = home.join(".tachyon/own-worker/w/workspaces/1/work");
+        let text = profile(&places(home), &[&job], Path::new("/tmp/x")).unwrap();
+        let open: Vec<&str> = text
+            .lines()
+            .skip_while(|line| *line != "(deny file-write*)")
+            .filter_map(|line| line.strip_prefix("(allow file-write* (subpath \""))
+            .collect();
+        assert!(open.iter().any(|line| line.contains("workspaces/1/work")));
+        assert!(open.iter().any(|line| line.contains("/models")));
+        for trusted in ["/Users/me\"", "/.cargo\"", "/.pi-rs\"", "/.cargo/bin\""] {
+            assert!(!open.iter().any(|line| line.contains(trusted)), "{trusted}");
+        }
+        // The worker's sign-in is closed, and the job below it open again.
+        let closed = text
+            .find("file-read* file-write* (subpath \"/Users/me/.tachyon\"")
+            .unwrap();
+        let reopened = text.rfind("workspaces/1/work").unwrap();
+        assert!(closed < reopened);
+    }
+
+    #[test]
+    fn a_path_cannot_add_a_rule() {
+        let home = Path::new("/Users/a\"b\\c");
+        let text = profile(&places(home), &[], Path::new("/tmp/x")).unwrap();
+        assert!(text.contains(r#"/Users/a\"b\\c/.cargo/registry"#));
+        assert!(profile(&places(Path::new("/Users/a\nb")), &[], Path::new("/tmp")).is_err());
+        assert!(profile(&places(Path::new("home")), &[], Path::new("/tmp")).is_err());
+    }
+
+    #[test]
+    fn publishing_credentials_do_not_reach_the_job() {
+        for key in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "TACHYON_API_KEY",
+            "SSH_AUTH_SOCK",
+            "GIT_DIR",
+        ] {
+            assert!(is_private(key), "{key}");
+        }
+        for key in ["PATH", "HOME", "FIREWORKS_API_KEY", "CARGO_HOME"] {
+            assert!(!is_private(key), "{key}");
+        }
+    }
+}

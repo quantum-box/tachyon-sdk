@@ -20,6 +20,7 @@ mod mcp;
 mod mcp_cli;
 mod ops_cli;
 mod org_cli;
+mod own_worker;
 mod pm_cli;
 mod pm_project_update_cli;
 mod pm_resource_cli;
