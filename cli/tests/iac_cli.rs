@@ -821,3 +821,74 @@ fn iac_apply_other_kinds_do_not_select_feature_flag_entries() {
     assert!(request_body(&requests[2]).contains("applyManifest"));
     assert!(!request_body(&requests[2]).contains("featureFlagEntries"));
 }
+
+const NOTICE: &str =
+    "CloudApp 'fieldadmin': it subscribes to 'shpo', but this tenant has no app of that name yet.";
+
+fn write_subscribing_app(dir: &Path) -> std::path::PathBuf {
+    let manifest_path = dir.join("tachyon.json");
+    fs::write(
+        &manifest_path,
+        json!({
+            "apiVersion": "apps.tachy.one/v1alpha",
+            "kind": "CloudApp",
+            "metadata": { "name": "fieldadmin" },
+            "spec": { "subscriptions": ["shpo/order.placed"] }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    manifest_path
+}
+
+#[test]
+fn iac_apply_prints_each_notice() {
+    let tmp = TempDir::new().unwrap();
+    let manifest_path = write_subscribing_app(tmp.path());
+    let (output, requests) = run_iac_apply_with(
+        &manifest_path,
+        tmp.path(),
+        vec![
+            history_response(None),
+            r#"{"data":{"saveManifest":{"kind":"CloudApp"}}}"#.to_string(),
+            json!({"data": {"applyManifest": {
+                "success": true,
+                "notices": [NOTICE, "Second."],
+            }}})
+            .to_string(),
+        ],
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(request_body(&requests[2]).contains("notices"));
+    assert!(
+        stdout.contains(&format!("\nNotice: {NOTICE}\nNotice: Second.\n")),
+        "{stdout}"
+    );
+}
+
+// The server rejects an unknown field before it applies anything.
+#[test]
+fn iac_apply_works_with_a_server_without_notices() {
+    let tmp = TempDir::new().unwrap();
+    let manifest_path = write_subscribing_app(tmp.path());
+    let (output, requests) = run_iac_apply_with(
+        &manifest_path,
+        tmp.path(),
+        vec![
+            history_response(None),
+            r#"{"data":{"saveManifest":{"kind":"CloudApp"}}}"#.to_string(),
+            json!({"data": null, "errors": [{
+                "message": "Unknown field \"notices\" on type \"ApplyManifestResult\"."
+            }]})
+            .to_string(),
+            r#"{"data":{"applyManifest":{"success":true}}}"#.to_string(),
+        ],
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(!request_body(&requests[3]).contains("notices"));
+    assert!(!stdout.contains("Notice:"), "{stdout}");
+}

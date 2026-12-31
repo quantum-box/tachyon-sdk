@@ -1239,6 +1239,11 @@ const APPLY_MANIFEST_BASE_SELECTION: &str = "
               providersApplied
               seedDataTables { tableName created updated skipped }";
 
+/// Sentences about what the apply accepted but that does not work yet, or
+/// not as the manifest reads.
+const APPLY_MANIFEST_NOTICES_SELECTION: &str = "
+              notices";
+
 /// Per-entry FeatureFlags result (tachyon-api PLT-3399, slice S3399-1).
 const APPLY_MANIFEST_FEATURE_FLAG_SELECTION: &str = "
               featureFlagEntries {
@@ -1246,24 +1251,52 @@ const APPLY_MANIFEST_FEATURE_FLAG_SELECTION: &str = "
                 inactiveReason reason fields
               }";
 
-fn apply_manifest_query(with_feature_flag_entries: bool) -> String {
-    let feature_flags = if with_feature_flag_entries {
+/// Result fields that an older tachyon-api does not have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OptionalApplyFields {
+    notices: bool,
+    feature_flag_entries: bool,
+}
+
+impl OptionalApplyFields {
+    /// What is left to ask for after the server rejected `self` with
+    /// `error`, or `None` when it did not reject one of these fields.
+    /// GraphQL validates a document before executing it, so nothing was
+    /// applied and the request can be sent again without them.
+    fn without_unknown(self, error: &anyhow::Error) -> Option<Self> {
+        let message = error.to_string();
+        let known = |field| !is_unknown_field_error(&message, field);
+        let left = Self {
+            notices: self.notices && known("notices"),
+            feature_flag_entries: self.feature_flag_entries && known("featureFlagEntries"),
+        };
+        (left != self).then_some(left)
+    }
+}
+
+/// True when the server rejected the query because it predates `field`.
+/// The message may be the errors as JSON, where its quotes are escaped.
+pub(crate) fn is_unknown_field_error(message: &str, field: &str) -> bool {
+    message
+        .replace('\\', "")
+        .contains(&format!("Unknown field \"{field}\""))
+}
+
+fn apply_manifest_query(fields: OptionalApplyFields) -> String {
+    let notices = if fields.notices {
+        APPLY_MANIFEST_NOTICES_SELECTION
+    } else {
+        ""
+    };
+    let feature_flags = if fields.feature_flag_entries {
         APPLY_MANIFEST_FEATURE_FLAG_SELECTION
     } else {
         ""
     };
     format!(
         "mutation ApplyManifest($input: ApplyManifestInput!) {{\n  \
-         applyManifest(input: $input) {{{APPLY_MANIFEST_BASE_SELECTION}{feature_flags}\n  }}\n}}\n"
+         applyManifest(input: $input) {{{APPLY_MANIFEST_BASE_SELECTION}{notices}{feature_flags}\n  }}\n}}\n"
     )
-}
-
-/// True when the server rejected the query because it predates
-/// `featureFlagEntries`. GraphQL validates a document before executing it,
-/// so nothing was applied and the request can be sent again without it.
-fn is_unknown_feature_flag_entries_field(error: &anyhow::Error) -> bool {
-    let message = error.to_string();
-    message.contains("Unknown field") && message.contains("featureFlagEntries")
 }
 
 async fn apply_manifest_resource(
@@ -1272,9 +1305,13 @@ async fn apply_manifest_resource(
     name: &str,
     change_control_token: Option<&str>,
 ) -> Result<Value> {
-    let request = |with_feature_flag_entries: bool| {
-        json!({
-            "query": apply_manifest_query(with_feature_flag_entries),
+    let mut fields = OptionalApplyFields {
+        notices: true,
+        feature_flag_entries: kind == "FeatureFlags",
+    };
+    let data = loop {
+        let request = json!({
+            "query": apply_manifest_query(fields),
             "variables": {
                 "input": {
                     "kind": kind,
@@ -1282,30 +1319,40 @@ async fn apply_manifest_resource(
                     "dryRun": false,
                 }
             }
-        })
-    };
-    let with_feature_flag_entries = kind == "FeatureFlags";
-    let data = match graphql_request_with_change_control(
-        api,
-        request(with_feature_flag_entries),
-        change_control_token,
-    )
-    .await
-    {
-        Err(error)
-            if with_feature_flag_entries && is_unknown_feature_flag_entries_field(&error) =>
-        {
+        });
+        let error =
+            match graphql_request_with_change_control(api, request, change_control_token).await {
+                Ok(data) => break data,
+                Err(error) => error,
+            };
+        // Each retry asks for fewer fields, so this ends.
+        let Some(left) = fields.without_unknown(&error) else {
+            return Err(error);
+        };
+        if fields.feature_flag_entries && !left.feature_flag_entries {
             eprintln!(
                 "Note: this tachyon-api does not report FeatureFlags entries yet; \
                  applying without the per-entry result."
             );
-            graphql_request_with_change_control(api, request(false), change_control_token).await?
         }
-        result => result?,
+        fields = left;
     };
     data.get("applyManifest")
         .cloned()
         .ok_or_else(|| anyhow!("applyManifest not found in response"))
+}
+
+/// One line per notice of an `applyManifest` result, in the form that a
+/// build run by the control plane records.
+pub(crate) fn notice_lines(result: &Value) -> Vec<String> {
+    result
+        .get("notices")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|notice| format!("Notice: {notice}"))
+        .collect()
 }
 
 /// Human-readable summary of `featureFlagEntries`: one line per entry, then
@@ -1575,6 +1622,9 @@ async fn run_apply(
         for line in feature_flag_entry_report(&result) {
             println!("{line}");
         }
+        for line in notice_lines(&result) {
+            println!("{line}");
+        }
     }
     save_state(&state_path, &iac_state)?;
     Ok(())
@@ -1763,23 +1813,56 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn apply_query_selects_feature_flag_entries_only_when_asked() {
-        assert!(apply_manifest_query(true).contains("featureFlagEntries"));
-        assert!(!apply_manifest_query(false).contains("featureFlagEntries"));
-        for query in [apply_manifest_query(true), apply_manifest_query(false)] {
-            assert!(query.contains("applyManifest(input: $input)"));
-            assert!(query.contains("seedDataTables { tableName created updated skipped }"));
+    fn apply_query_selects_only_the_optional_fields_asked_for() {
+        for notices in [true, false] {
+            for feature_flag_entries in [true, false] {
+                let query = apply_manifest_query(OptionalApplyFields {
+                    notices,
+                    feature_flag_entries,
+                });
+                assert_eq!(query.contains("notices"), notices);
+                assert_eq!(query.contains("featureFlagEntries"), feature_flag_entries);
+                assert!(query.contains("applyManifest(input: $input)"));
+                assert!(query.contains("seedDataTables { tableName created updated skipped }"));
+            }
         }
     }
 
     #[test]
-    fn unknown_field_error_is_detected_for_older_servers() {
-        let older = anyhow!(
-            r#"graphql error: [{{"message":"Unknown field \"featureFlagEntries\" on type \"ApplyManifestResult\"."}}]"#
+    fn only_the_fields_an_older_server_rejects_are_dropped() {
+        let all = OptionalApplyFields {
+            notices: true,
+            feature_flag_entries: true,
+        };
+        let unknown = |field: &str| {
+            let errors = json!([{
+                "message": format!("Unknown field \"{field}\" on type \"ApplyManifestResult\".")
+            }]);
+            anyhow!("graphql error: {errors}")
+        };
+        assert_eq!(
+            all.without_unknown(&unknown("notices")),
+            Some(OptionalApplyFields {
+                notices: false,
+                feature_flag_entries: true
+            })
         );
-        assert!(is_unknown_feature_flag_entries_field(&older));
+        let left = all.without_unknown(&unknown("featureFlagEntries"));
+        assert_eq!(
+            left,
+            Some(OptionalApplyFields {
+                notices: true,
+                feature_flag_entries: false
+            })
+        );
+        // Not asked for any more, so there is nothing left to drop.
+        assert_eq!(
+            left.unwrap()
+                .without_unknown(&unknown("featureFlagEntries")),
+            None
+        );
         let other = anyhow!("graphql error: FeatureFlags manifest rejected 1 entry");
-        assert!(!is_unknown_feature_flag_entries_field(&other));
+        assert_eq!(all.without_unknown(&other), None);
     }
 
     #[test]

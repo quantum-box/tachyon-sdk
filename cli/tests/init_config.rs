@@ -2055,3 +2055,116 @@ fn env_set_preview_plain_and_unset_key_use_targeted_paths() {
         "delete request was {delete_req}"
     );
 }
+
+/// `tachyon manifest apply` of one app that only subscribes to an event.
+/// `server` answers each GraphQL request body.
+fn apply_subscribing_app(server: fn(&str) -> &'static str) -> (std::process::Output, Vec<String>) {
+    let tmp = TempDir::new().unwrap();
+    let manifest = tmp.path().join("tachyon.yml");
+    fs::write(
+        &manifest,
+        r#"
+apiVersion: apps.tachy.one/v1alpha
+kind: CloudApps
+metadata:
+  name: receiver
+spec:
+  apps:
+    - name: receiver
+      repository:
+        url: https://github.com/quantum-box/receiver
+        owner: quantum-box
+        name: receiver
+      deploymentTarget: lambda
+      subscriptions:
+        - shpo/order.placed
+"#,
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, rx) = mpsc::channel();
+    // Ends with the test process.
+    thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0_u8; 16384];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = if req.starts_with("GET /v1/build-runner-backends ") {
+                build_runner_backend_availability_body()
+            } else if req.starts_with("GET /v1/compute/apps ") {
+                r#"{"apps":[]}"#
+            } else if req.starts_with("POST /v1/compute/apps ") {
+                r#"{"id":"app_receiver","name":"receiver","repository_url":"https://github.com/quantum-box/receiver","repository_owner":"quantum-box","repository_name":"receiver","default_branch":"main","framework":"next_js","deployment_target":"lambda"}"#
+            } else {
+                tx.send(req.clone()).unwrap();
+                server(&req)
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        }
+    });
+
+    let output = isolated_command(tmp.path())
+        .current_dir(tmp.path())
+        .env("TACHYON_API_URL", url)
+        .env("TACHYON_API_KEY", "test-token")
+        .env("TACHYON_TENANT_ID", "tn_01hjryxysgey07h5jz5wagqj0m")
+        .args([
+            "manifest",
+            "apply",
+            "-f",
+            manifest.to_str().unwrap(),
+            "--environment",
+            "sandbox",
+        ])
+        .output()
+        .expect("run tachyon manifest apply");
+    assert!(
+        output.status.success(),
+        "manifest apply failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (output, rx.try_iter().collect())
+}
+
+#[test]
+fn manifest_apply_prints_the_notice_about_a_misspelt_publisher() {
+    let (output, requests) = apply_subscribing_app(|req| {
+        if req.contains("SaveManifest") {
+            r#"{"data":{"saveManifest":{"kind":"CloudApp"}}}"#
+        } else {
+            r#"{"data":{"applyManifest":{"success":true,"notices":["CloudApp 'receiver': it subscribes to 'shpo', but this tenant has no app of that name yet."]}}}"#
+        }
+    });
+
+    assert!(requests[0].contains("shpo/order.placed"), "{requests:#?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(
+            "Notice: CloudApp 'receiver': it subscribes to 'shpo', but this tenant has no app of that name yet."
+        ),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn manifest_apply_works_with_a_server_without_notices() {
+    let (output, requests) = apply_subscribing_app(|req| {
+        if req.contains("SaveManifest") {
+            r#"{"data":{"saveManifest":{"kind":"CloudApp"}}}"#
+        } else if req.contains("notices") {
+            r#"{"data":null,"errors":[{"message":"Unknown field \"notices\" on type \"ApplyManifestResult\"."}]}"#
+        } else {
+            r#"{"data":{"applyManifest":{"success":true}}}"#
+        }
+    });
+
+    assert_eq!(requests.len(), 3, "{requests:#?}");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("Notice:"));
+}
