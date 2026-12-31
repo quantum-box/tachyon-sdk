@@ -85,6 +85,8 @@ What a job can do on your Mac:
 Also:
 
 - A job that names a repository missing from `--repo` fails without starting.
+- A compiler cache that runs as a background program (kache) is not used, so
+  the first build of a job takes longer.
 - Large builds share the machine: start with `--jobs 2` for a big Rust
   repository.
 - Stopping the worker stops its jobs and reports them as failed. They can be

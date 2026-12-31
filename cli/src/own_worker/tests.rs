@@ -69,7 +69,7 @@ exec "$@""#,
                 r#"printf '%s\n' "$@" > {root}/pi-args
 session="$3"
 for prompt in "$@"; do :; done
-[ -s "$session" ] || echo '{{"type":"session","id":"s-1"}}' > "$session"
+[ -s "$session" ] || echo '{{"id":1,"event":{{"type":"created","session_id":"s-1"}}}}' > "$session"
 {pi}"#,
                 root = root.path().display()
             ),

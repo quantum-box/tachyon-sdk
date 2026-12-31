@@ -122,7 +122,7 @@ pub(super) fn session_id(session: &Path) -> Option<String> {
         .read_line(&mut line)
         .ok()?;
     let header: Value = serde_json::from_str(&line).ok()?;
-    header["id"].as_str().map(str::to_string)
+    header["event"]["session_id"].as_str().map(str::to_string)
 }
 
 /// Ends everything the job started, also when its task is dropped.
