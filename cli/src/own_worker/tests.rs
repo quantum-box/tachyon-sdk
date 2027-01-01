@@ -341,6 +341,24 @@ async fn a_program_gives_the_model_key_outside_the_sandbox() {
 }
 
 #[test]
+fn the_title_comes_from_the_last_line_of_the_answer() {
+    let mut answer = "Done.\n\nTitle: docs: say where a job runs\n".to_string();
+    let title = take_title(&mut answer);
+    assert_eq!(title.as_deref(), Some("docs: say where a job runs"));
+    assert_eq!(answer, "Done.");
+    for kept in [
+        "Done.",
+        "Title: only a title",
+        "Done.\nTitle:",
+        "Title: a\nDone.",
+    ] {
+        let mut answer = kept.to_string();
+        assert_eq!(take_title(&mut answer), None);
+        assert_eq!(answer, kept);
+    }
+}
+
+#[test]
 fn an_account_name_or_an_endpoint_is_not_a_secret() {
     let home = tempfile::tempdir().unwrap();
     let write = |name: &str, value: Value| {
