@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## tachyon-cli-v0.6.115
+
+### Fixed
+
+- With `tachyon worker own`, a request that asks for a pull request no longer
+  makes pi try to open one itself and report that there is none.
+
 ## tachyon-cli-v0.6.114
 
 ### Changed
