@@ -622,7 +622,7 @@ async fn a_new_worker_waits_for_the_old_one_to_stop() {
 
 fn asks_for(model: Value) -> Job {
     let mut job = job();
-    job.metadata["model"] = model;
+    job.metadata["own_model"] = model;
     job
 }
 
