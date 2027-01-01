@@ -34,6 +34,7 @@ use crate::worker_cli::{default_worker_id, hostname, system_info};
 
 mod sandbox;
 mod sign_in;
+mod subscriptions;
 mod turn;
 
 const PROVIDER: &str = "containerized_pi";
@@ -192,6 +193,9 @@ struct Settings {
     sandbox: PathBuf,
     pi: PathBuf,
     gh: PathBuf,
+    codex: PathBuf,
+    /// The Antigravity CLI.
+    agy: PathBuf,
 }
 
 impl Settings {
@@ -238,6 +242,8 @@ impl Settings {
             sandbox: sandbox::PROGRAM.into(),
             pi: "pi".into(),
             gh: "gh".into(),
+            codex: "codex".into(),
+            agy: "agy".into(),
         })
     }
 
@@ -441,8 +447,14 @@ impl Cloud {
         Ok(claimed.job)
     }
 
-    async fn heartbeat(&self, active: usize) -> Result<()> {
-        let _: Value = self
+    /// Returns whether the cloud wants to know what is left of this person's
+    /// subscriptions.
+    async fn heartbeat(
+        &self,
+        active: usize,
+        subscriptions: Option<&[subscriptions::Balance]>,
+    ) -> Result<bool> {
+        let answer: Value = self
             .api()
             .await?
             .post(
@@ -450,10 +462,11 @@ impl Cloud {
                 &json!({
                     "active_jobs": active,
                     "status": if active == 0 { "idle" } else { "active" },
+                    "system_metrics": subscriptions.map(|read| json!({ "subscriptions": read })),
                 }),
             )
             .await?;
-        Ok(())
+        Ok(answer["report_subscriptions"] == true)
     }
 
     async fn deregister(&self) -> Result<()> {
@@ -521,6 +534,7 @@ async fn serve(settings: Arc<Settings>, cloud: Arc<Cloud>) -> Result<()> {
 
     let shared = Arc::new(Shared::default());
     let mut running = JoinSet::new();
+    let mut subscriptions = subscriptions::Watch::default();
     let mut shutdown = Box::pin(crate::worker_cli::shutdown_signal());
     let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
     let mut sweep = tokio::time::interval(Duration::from_secs(60 * 60));
@@ -534,8 +548,9 @@ async fn serve(settings: Arc<Settings>, cloud: Arc<Cloud>) -> Result<()> {
                 }
             }
             _ = heartbeat.tick() => {
-                if let Err(error) = cloud.heartbeat(running.len()).await {
-                    eprintln!("Heartbeat failed: {error:#}");
+                match cloud.heartbeat(running.len(), subscriptions.latest()).await {
+                    Ok(wanted) => subscriptions.follow(wanted, &settings),
+                    Err(error) => eprintln!("Heartbeat failed: {error:#}"),
                 }
             }
             _ = sweep.tick() => forget_old_work(&settings, &shared),

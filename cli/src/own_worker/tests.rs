@@ -105,6 +105,8 @@ echo https://github.com/acme/app/pull/7"#,
             sandbox,
             pi: program,
             gh,
+            codex: at("codex"),
+            agy: at("agy"),
         };
         fs::create_dir_all(settings.root.join("repositories")).unwrap();
         Self { root, settings }
