@@ -45,7 +45,10 @@ fn is_model_name(name: &str) -> bool {
 /// The model of a job. One that this version does not know is refused, never
 /// replaced by another.
 pub(super) fn for_job(settings: &Settings, job: &Job) -> Result<PiModel> {
-    let asked = job.metadata.get("own_model").filter(|asked| !asked.is_null());
+    let asked = job
+        .metadata
+        .get("own_model")
+        .filter(|asked| !asked.is_null());
     let Some(asked) = asked else {
         return Ok(settings.model.clone());
     };
