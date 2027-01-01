@@ -29,23 +29,31 @@ case "$ARCH" in
     ;;
 esac
 
-ARTIFACT="${BIN_NAME}-${OS}-${ARCH}"
-
 # Resolve the latest release asset via GitHub's /releases/latest/download/<asset>
 # redirect. This avoids the GitHub REST API anonymous 60 req/hr/IP rate limit:
 # the URL 302s to releases/download/<tag>/<asset>, no REST call required.
-DOWNLOAD_URL="https://github.com/${REPO}/releases/latest/download/${ARTIFACT}.tar.gz"
-
-echo "Downloading ${BIN_NAME} (${OS}/${ARCH}) from latest release..."
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-curl -fsSL \
-  -H "User-Agent: tachyon-sdk-installer/1.0" \
-  "$DOWNLOAD_URL" \
-  -o "${TMP_DIR}/${ARTIFACT}.tar.gz"
+# download <platform>: leaves the binary of that release asset in TMP_DIR.
+download() {
+  artifact="${BIN_NAME}-$1-${ARCH}"
+  echo "Downloading ${BIN_NAME} ($1/${ARCH}) from latest release..."
+  curl -fsSL \
+    -H "User-Agent: tachyon-sdk-installer/1.0" \
+    "https://github.com/${REPO}/releases/latest/download/${artifact}.tar.gz" \
+    -o "${TMP_DIR}/${artifact}.tar.gz"
+  tar -xzf "${TMP_DIR}/${artifact}.tar.gz" -C "$TMP_DIR"
+}
 
-tar -xzf "${TMP_DIR}/${ARTIFACT}.tar.gz" -C "$TMP_DIR"
+download "$OS"
+
+# The linux asset needs a recent glibc. Where it cannot start (Debian 12,
+# Ubuntu 22.04, Alpine), the statically linked one does.
+if [ "$OS" = "linux" ] && ! "${TMP_DIR}/${BIN_NAME}" --version >/dev/null 2>&1; then
+  echo "This system cannot run that build; using the statically linked one."
+  download linux-musl
+fi
 
 # Determine install location
 if [ -w /usr/local/bin ]; then
