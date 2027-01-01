@@ -73,7 +73,8 @@ also reports how much is left of your subscriptions, every five minutes. It
 asks `codex app-server` for ChatGPT and `agy usage --json` for Google AI, and
 neither uses a model. It sends the share that remains, the length of the limit
 and when it resets, and never a sign-in or an account name. A service whose
-command is not installed is left out. Only you can see the numbers.
+command is not installed is left out. When a reading fails, the last numbers
+stay with the time they were read. Only you can see the numbers.
 
 For each job the worker:
 
