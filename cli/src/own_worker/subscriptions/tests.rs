@@ -67,7 +67,7 @@ cat <<'JSON'
 JSON"#;
 
 async fn seen(settings: &Settings) -> Value {
-    let mut read = json!(read(settings).await);
+    let mut read = json!(read(settings, &[]).await);
     for balance in read.as_array_mut().unwrap() {
         let at = balance.as_object_mut().unwrap().remove("checked_at");
         chrono::DateTime::parse_from_rfc3339(at.unwrap().as_str().unwrap()).unwrap();
@@ -119,6 +119,19 @@ async fn a_tool_that_does_not_say_is_unknown_and_a_missing_one_is_left_out() {
             "{broken}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_failed_reading_keeps_the_numbers_from_before_with_their_time() {
+    let (root, settings) = machine(None, Some(AGY));
+    let before = read(&settings, &[]).await;
+    assert!(!before[0].limits.is_empty());
+
+    fs::write(root.path().join("agy"), "#!/bin/sh\nexit 1\n").unwrap();
+    assert_eq!(read(&settings, &before).await, before);
+
+    fs::remove_file(root.path().join("agy")).unwrap();
+    assert_eq!(read(&settings, &before).await, vec![]);
 }
 
 #[tokio::test]

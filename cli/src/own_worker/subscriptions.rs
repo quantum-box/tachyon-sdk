@@ -10,7 +10,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{ChildStdin, ChildStdout};
 
 const EVERY: Duration = Duration::from_secs(5 * 60);
-const TIMEOUT: Duration = Duration::from_secs(30);
+/// The tools need a few seconds, but much longer while a job builds beside them.
+const TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_LIMITS: usize = 16;
 
 /// One subscription. `limits` is empty when the tool is here but did not say.
@@ -60,41 +61,53 @@ impl Watch {
         if due && self.reading.is_empty() {
             self.started = Some(std::time::Instant::now());
             let settings = settings.clone();
-            self.reading.spawn(async move { read(&settings).await });
+            let before = self.latest.clone().unwrap_or_default();
+            self.reading
+                .spawn(async move { read(&settings, &before).await });
         }
     }
 }
 
-async fn read(settings: &Settings) -> Vec<Balance> {
+/// `before` is what the last reading found.
+async fn read(settings: &Settings, before: &[Balance]) -> Vec<Balance> {
     let (chatgpt, google) = tokio::join!(
-        balance("chatgpt", &settings.codex, chatgpt(settings)),
-        balance("google_ai", &settings.agy, google_ai(settings)),
+        balance("chatgpt", &settings.codex, chatgpt(settings), before),
+        balance("google_ai", &settings.agy, google_ai(settings), before),
     );
     chatgpt.into_iter().chain(google).collect()
 }
 
-/// `None` when the service's tool is not installed.
+/// `None` when the service's tool is not installed. When it does not say, the
+/// numbers from before stay, with the time they were read.
 async fn balance(
     service: &'static str,
     program: &Path,
     limits: impl std::future::Future<Output = Result<Vec<Limit>>>,
+    before: &[Balance],
 ) -> Option<Balance> {
     if !installed(program) {
         return None;
     }
-    let limits = match tokio::time::timeout(TIMEOUT, limits).await {
-        Ok(Ok(limits)) => limits,
-        // The tool's own words may name the account, so they are not logged.
-        Ok(Err(_)) | Err(_) => {
-            eprintln!("Could not read what is left of {service}");
-            vec![]
+    let why = match tokio::time::timeout(TIMEOUT, limits).await {
+        Ok(Ok(limits)) => {
+            return Some(Balance {
+                service,
+                checked_at: chrono::Utc::now().to_rfc3339(),
+                limits,
+            })
         }
+        // The tool's own words may name the account, so they are not logged.
+        Ok(Err(_)) => "its tool failed or gave no usable answer".to_string(),
+        Err(_) => format!("its tool took over {} seconds", TIMEOUT.as_secs()),
     };
-    Some(Balance {
+    let now = chrono::Utc::now().to_rfc3339();
+    eprintln!("{now} Could not read what is left of {service}: {why}");
+    let known = before.iter().find(|known| known.service == service);
+    Some(known.cloned().unwrap_or(Balance {
         service,
-        checked_at: chrono::Utc::now().to_rfc3339(),
-        limits,
-    })
+        checked_at: now,
+        limits: vec![],
+    }))
 }
 
 fn installed(program: &Path) -> bool {

@@ -20,6 +20,9 @@
   `auth.json` as the source of a key.
 - `mise run` works in a job of `tachyon worker own`. Mise could not record the
   clone's settings, so a repository's own checks did not start.
+- `tachyon worker own` keeps the last known numbers of a subscription when one
+  reading fails, gives the tools 90 seconds on a busy machine, and logs when and
+  how a reading failed.
 
 ## tachyon-cli-v0.6.118
 
