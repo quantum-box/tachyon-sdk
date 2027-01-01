@@ -14,6 +14,8 @@
 
 ### Fixed
 
+- `scripts/install.sh` installs the statically linked build where the normal one
+  cannot start, such as on Debian 12 and Ubuntu 22.04, whose glibc is older.
 - A job of `tachyon worker own` can renew pi's ChatGPT sign-in. The sandbox
   refused the lock files pi takes for it, so turns failed once the access token
   had expired.
