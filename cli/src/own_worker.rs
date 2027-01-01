@@ -187,6 +187,8 @@ struct Settings {
     keep: Duration,
     /// Clones and job directories. Only this worker writes here.
     root: PathBuf,
+    /// See [`sign_in::programs`].
+    key_programs: Vec<String>,
     places: sandbox::Places,
     git_base: String,
     /// Name and email of the commits.
@@ -216,6 +218,18 @@ impl Settings {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(default))
         };
+        let root = home.join(".tachyon").join("own-worker").join(&worker_id);
+        let pi_home = if cfg!(target_os = "macos") {
+            folder(&["PI_RS_HOME", "PI_CODING_AGENT_DIR"], ".pi-rs")
+        } else {
+            root.join("pi")
+        };
+        let mut private = vec![crate::auth::config_dir()?];
+        private.extend(env::var_os("GH_CONFIG_DIR").map(PathBuf::from));
+        if let Some(config) = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from) {
+            private.extend(["gh", "gcloud"].map(|name| config.join(name)));
+        }
+        private.retain(|path| path.is_absolute());
         let mut writable = Vec::new();
         for path in &args.writable {
             writable.push(
@@ -224,7 +238,8 @@ impl Settings {
             );
         }
         Ok(Self {
-            root: home.join(".tachyon").join("own-worker").join(&worker_id),
+            root,
+            key_programs: sign_in::programs(&pi_home)?,
             worker_id,
             repositories: args.repositories.clone(),
             parallel: args.jobs as usize,
@@ -236,7 +251,8 @@ impl Settings {
             keep: Duration::from_secs(args.keep_days * 24 * 60 * 60),
             places: sandbox::Places {
                 cargo_home: folder(&["CARGO_HOME"], ".cargo"),
-                pi_home: folder(&["PI_RS_HOME", "PI_CODING_AGENT_DIR"], ".pi-rs"),
+                pi_home,
+                private,
                 extra: writable,
                 home,
             },
@@ -809,7 +825,12 @@ async fn work(settings: &Settings, shared: &Shared, job: &Job) -> Result<Done> {
 
     // Pi may renew the sign-in while it works.
     let mut secrets = sign_in::secrets(&settings.places.pi_home)?;
-    let key = sign_in::model_key(&settings.places.pi_home, model.provider.as_deref()).await?;
+    let key = sign_in::model_key(
+        &settings.places.pi_home,
+        model.provider.as_deref(),
+        &settings.key_programs,
+    )
+    .await?;
     secrets.extend(key.clone());
     let turn = turn::run(
         settings,

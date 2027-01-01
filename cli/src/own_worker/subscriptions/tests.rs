@@ -16,6 +16,7 @@ fn machine(codex: Option<&str>, agy: Option<&str>) -> (tempfile::TempDir, Arc<Se
     };
     let home = root.path().to_path_buf();
     let settings = Settings {
+        key_programs: vec![],
         worker_id: "own-mac".into(),
         repositories: vec![],
         parallel: 1,
@@ -26,6 +27,7 @@ fn machine(codex: Option<&str>, agy: Option<&str>) -> (tempfile::TempDir, Arc<Se
         places: sandbox::Places {
             cargo_home: home.join(".cargo"),
             pi_home: home.join(".pi-rs"),
+            private: vec![],
             extra: vec![],
             home,
         },

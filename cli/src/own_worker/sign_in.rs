@@ -30,9 +30,25 @@ pub(super) fn default_model(pi_home: &Path) -> Option<String> {
     settings["defaultModel"].as_str().map(str::to_string)
 }
 
+/// The programs that `auth.json` names for a key. A job can write that file,
+/// so the worker starts only those that were in it when it began.
+pub(super) fn programs(pi_home: &Path) -> Result<Vec<String>> {
+    let saved = read(pi_home, "auth.json")?;
+    let keys = saved.as_object().into_iter().flat_map(|all| all.values());
+    Ok(keys
+        .filter_map(|saved| saved["key"].as_str())
+        .filter(|key| key.starts_with('!'))
+        .map(str::to_string)
+        .collect())
+}
+
 /// The key of the model when pi is set to ask a program for it (`!command`).
 /// Such a program reads the keychain or a vault, which a job cannot.
-pub(super) async fn model_key(home: &Path, provider: Option<&str>) -> Result<Option<String>> {
+pub(super) async fn model_key(
+    home: &Path,
+    provider: Option<&str>,
+    programs: &[String],
+) -> Result<Option<String>> {
     let provider = match provider {
         Some(name) => name.to_string(),
         None => match read(home, "settings.json")?["defaultProvider"].as_str() {
@@ -45,6 +61,11 @@ pub(super) async fn model_key(home: &Path, provider: Option<&str>) -> Result<Opt
     let configured = if saved["key"].is_string() {
         if saved["literal"] == true {
             return Ok(None);
+        }
+        if let Some(key) = saved["key"].as_str().filter(|key| key.starts_with('!')) {
+            if !programs.iter().any(|known| known == key) {
+                bail!("the program that gives pi its {provider} key is new; if you set it, restart the worker");
+            }
         }
         saved["key"].clone()
     } else {

@@ -37,8 +37,8 @@ const LINUX_CACHES: &[&str] = &[
     ".local/share/pnpm/store",
 ];
 
-/// Settings of pi that a later turn trusts. They exist before a job starts,
-/// so that it cannot be the one to make them.
+/// Settings of pi that the owner may make in the worker's own home of pi.
+/// They exist before a job starts, so that it cannot be the one to make them.
 const PI_SETTINGS: &[&str] = &["settings.json", "models.json"];
 
 /// The same caches on macOS.
@@ -86,6 +86,9 @@ const PRIVATE: &[&str] = &[
     "Library/Safari",
 ];
 
+/// On Linux also the pi of the owner: a job has the worker's.
+const LINUX_PRIVATE: &[&str] = &[".pi", ".pi-rs"];
+
 /// They act outside the sandbox for whoever starts them.
 const ESCAPES: &[&str] = &[
     "/bin/launchctl",
@@ -100,8 +103,11 @@ const ESCAPES: &[&str] = &[
 pub(super) struct Places {
     pub home: PathBuf,
     pub cargo_home: PathBuf,
-    /// Pi's home. The job may renew the sign-in there and nothing else.
+    /// Pi's home. The job may renew the sign-in there and nothing else. On
+    /// Linux the worker has one of its own, see [`mounts`].
     pub pi_home: PathBuf,
+    /// Credentials that the environment puts elsewhere than [`PRIVATE`].
+    pub private: Vec<PathBuf>,
     /// Further folders the owner opened with `--allow-write`.
     pub extra: Vec<PathBuf>,
 }
@@ -166,6 +172,7 @@ pub(super) fn command<S: AsRef<OsStr>>(
     let mut command = Command::new(program);
     if is_bubblewrap(program) {
         command.args(mounts(places, folders, temporary)?).arg("--");
+        command.env("PI_RS_HOME", &places.pi_home);
     } else {
         command.arg("-p").arg(profile(places, folders, temporary)?);
     }
@@ -245,32 +252,18 @@ fn mounts(places: &Places, folders: &[&Path], temporary: &Path) -> Result<Vec<Os
         open.push(path);
     }
     open.extend(places.extra.iter().cloned());
-
-    // Pi replaces its sign-in with a new file next to it, so the folder is
-    // open and what else is in it is closed again.
-    create_dir_all(&places.pi_home)?;
-    for name in PI_SETTINGS {
-        ensure_file(&places.pi_home.join(name), "{}")?;
-    }
-    open.push(places.pi_home.clone());
     for path in &open {
         let path = resolved(path)?;
         mount("--bind", &[&path, &path]);
     }
-    for entry in fs::read_dir(&places.pi_home)? {
-        let entry = entry?;
-        if !is_sign_in(&entry.file_name().to_string_lossy()) {
-            let path = resolved(&places.pi_home)?.join(entry.file_name());
-            // A link leads to a place that is closed already.
-            if !entry.file_type()?.is_symlink() {
-                mount("--ro-bind", &[&path, &path]);
-            }
-        }
-    }
 
-    for name in PRIVATE {
+    let private = PRIVATE.iter().chain(LINUX_PRIVATE);
+    for path in private
+        .map(|name| places.home.join(name))
+        .chain(places.private.iter().cloned())
+    {
         // A missing one cannot appear: the folder above it is closed.
-        let Ok(path) = places.home.join(name).canonicalize() else {
+        let Ok(path) = path.canonicalize() else {
             continue;
         };
         if path.is_dir() {
@@ -283,7 +276,42 @@ fn mounts(places: &Places, folders: &[&Path], temporary: &Path) -> Result<Vec<Os
         let path = resolved(path)?;
         mount("--bind", &[&path, &path]);
     }
+
+    // Pi replaces its sign-in with a new file next to it, so the folder must
+    // be open, and a mount cannot tell the names in it apart. That is why
+    // the worker has a home of pi of its own: no pi outside the sandbox
+    // loads what a job leaves there, and the next job does not find it.
+    clean_pi_home(&places.pi_home)?;
+    let pi_home = resolved(&places.pi_home)?;
+    mount("--bind", &[&pi_home, &pi_home]);
+    for name in PI_SETTINGS {
+        let path = pi_home.join(name);
+        mount("--ro-bind", &[&path, &path]);
+    }
     Ok(all)
+}
+
+/// Leaves the sign-in and the owner's settings in the worker's home of pi.
+fn clean_pi_home(pi_home: &Path) -> Result<()> {
+    create_dir_all(pi_home)?;
+    for entry in fs::read_dir(pi_home)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if is_sign_in(&name) || PI_SETTINGS.contains(&name.as_ref()) {
+            continue;
+        }
+        let removed = if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())
+        } else {
+            fs::remove_file(entry.path())
+        };
+        removed.with_context(|| format!("failed to remove {}", entry.path().display()))?;
+    }
+    for name in PI_SETTINGS {
+        ensure_file(&pi_home.join(name), "{}")?;
+    }
+    Ok(())
 }
 
 fn resolved(path: &Path) -> Result<PathBuf> {
@@ -348,8 +376,12 @@ fn profile(places: &Places, folders: &[&Path], temporary: &Path) -> Result<Strin
         "(allow file-write* (require-all (subpath {pi_home}) \
          (regex #\"/((auth|chatgpt-[a-z]+)\\.(json|lock)[^/]*|\\.pi-rs-auth-[^/]*(/.*)?|\\.tmp[^/]*)$\")))"
     )?;
-    for name in PRIVATE {
-        let path = quoted(&places.home.join(name))?;
+    for path in PRIVATE
+        .iter()
+        .map(|name| places.home.join(name))
+        .chain(places.private.iter().cloned())
+    {
+        let path = quoted(&path)?;
         writeln!(text, "(deny file-read* file-write* (subpath {path}))")?;
     }
     // The job's own folder is below `.tachyon`. Resolving its path looks at
@@ -392,6 +424,7 @@ mod tests {
             home: home.into(),
             cargo_home: home.join(".cargo"),
             pi_home: home.join(".pi-rs"),
+            private: vec![],
             extra: vec![home.join("models")],
         }
     }

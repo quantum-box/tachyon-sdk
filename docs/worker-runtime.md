@@ -43,7 +43,16 @@ It needs `gh auth login`, a git name and email, and
 
 On Linux, such as a VM of your own, it also needs
 [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`), and a service
-manager of yours keeps `own run` going: `own install` is for macOS.
+manager of yours keeps `own run` going: `own install` is for macOS. The worker
+has its own home of pi there, apart from the pi you use yourself. Sign in to it
+once, with the worker ID you give to `--worker-id`:
+
+```sh
+PI_RS_HOME=~/.tachyon/own-worker/<worker-id>/pi pi auth login openai-chatgpt
+```
+
+Besides the sign-in, only `settings.json` and `models.json` stay in that
+folder: the worker clears the rest before each job.
 
 ```sh
 # Run while the shell is open
@@ -95,6 +104,9 @@ What a job can do on your Mac:
   refuses to publish a change, answer or error that contains that sign-in, but
   it cannot watch what a job sends. List only repositories you trust.
 - Your pi extensions and MCP servers are not loaded.
+- A job can change pi's `auth.json`. If you have a program print a key there
+  (`"key": "!command"`), restart the worker after you change that program: it
+  starts only those it knew when it began.
 
 Also:
 
