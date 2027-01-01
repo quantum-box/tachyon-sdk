@@ -20,7 +20,9 @@ that the repository asks for. You can write only in this folder, in $TMPDIR \
 and in the build caches. Leave your changes in the working tree: do not \
 commit, push or open a pull request, the machine does that after you end. \
 End with a short summary, in the language of the request, of what you \
-changed, what you checked and what is left.";
+changed, what you checked and what is left. Write the last line of it as \
+`Title: ` and a title of at most 70 characters for the pull request, in the \
+style of the titles in `git log`.";
 
 #[derive(Debug, Default)]
 pub(super) struct Turn {

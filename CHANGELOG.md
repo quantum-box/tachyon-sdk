@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## tachyon-cli-v0.6.114
+
+### Changed
+
+- `tachyon worker own` gives a pull request a short title for the change
+  instead of the start of the request.
+
 ## tachyon-cli-v0.6.113
 
 ### Added

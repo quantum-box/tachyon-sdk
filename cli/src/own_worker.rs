@@ -799,7 +799,7 @@ async fn work(settings: &Settings, shared: &Shared, job: &Job) -> Result<Done> {
     )
     .await;
     secrets.extend(sign_in::secrets(&settings.places.pi_home)?);
-    let turn = match turn {
+    let mut turn = match turn {
         Err(error) if contains_secret(format!("{error:#}").as_bytes(), &secrets) => {
             bail!("pi failed")
         }
@@ -808,7 +808,7 @@ async fn work(settings: &Settings, shared: &Shared, job: &Job) -> Result<Done> {
     if contains_secret(turn.answer.as_bytes(), &secrets) {
         bail!("The answer contained pi's sign-in, so nothing was published");
     }
-    let title = job_title(job);
+    let title = take_title(&mut turn.answer).unwrap_or_else(|| job_title(job));
     if checkout
         .commit(&title, &job.coding_job_id, &secrets, &settings.author)
         .await?
@@ -897,6 +897,19 @@ async fn resume(
         }
     }
     Ok((checkout, published))
+}
+
+/// Takes the title that pi ends its answer with off the answer.
+fn take_title(answer: &mut String) -> Option<String> {
+    let text = answer.trim_end();
+    let (rest, last) = text.rsplit_once('\n')?;
+    let title = last.trim().strip_prefix("Title:")?.trim().trim_matches('`');
+    if title.is_empty() {
+        return None;
+    }
+    let title = clip(title, 90);
+    *answer = rest.trim_end().to_string();
+    Some(title)
 }
 
 fn job_title(job: &Job) -> String {
