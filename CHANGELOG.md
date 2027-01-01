@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- `tachyon worker own run` also works on Linux, such as a VM of your own. Jobs
+  run under bubblewrap (`bwrap`) there, with the same limits as on a Mac except
+  that local sockets outside `/tmp` and `/run` stay in reach.
+
 ## tachyon-cli-v0.6.118
 
 ### Added

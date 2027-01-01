@@ -1,6 +1,6 @@
-//! Where a job runs. This is the one place that knows it: today the host
-//! itself under macOS `sandbox-exec`, so the job has the person's own
-//! toolchain. Another boundary replaces [`command`] and [`check`].
+//! Where a job runs. This is the one place that knows it: the host itself,
+//! so the job has the person's own toolchain, under `sandbox-exec` on macOS
+//! and under `bwrap` (bubblewrap) on Linux, such as a VM of the person's own.
 //!
 //! The job reads the machine and uses the network. It writes only to its own
 //! folder, its temporary folder and the build caches. Places that another
@@ -9,16 +9,39 @@
 //! outside the sandbox act for the job, and the credentials that could
 //! publish something, are closed too.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
-pub(super) const PROGRAM: &str = "/usr/bin/sandbox-exec";
+pub(super) const PROGRAM: &str = if cfg!(target_os = "macos") {
+    "/usr/bin/sandbox-exec"
+} else {
+    "/usr/bin/bwrap"
+};
 
-/// Caches below the home directory that builds share between jobs.
+/// Caches below the home directory that builds share between jobs on Linux.
+const LINUX_CACHES: &[&str] = &[
+    ".npm/_cacache",
+    ".npm/_logs",
+    ".cache/go-build",
+    ".cache/node",
+    ".cache/pip",
+    ".cache/pnpm",
+    ".cache/rustc-slot",
+    ".cache/sccache",
+    ".cache/uv",
+    ".local/share/pnpm/store",
+];
+
+/// Settings of pi that a later turn trusts. They exist before a job starts,
+/// so that it cannot be the one to make them.
+const PI_SETTINGS: &[&str] = &["settings.json", "models.json"];
+
+/// The same caches on macOS.
 const CACHES: &[&str] = &[
     ".npm/_cacache",
     ".npm/_logs",
@@ -83,12 +106,49 @@ pub(super) struct Places {
 pub(super) fn check(program: &Path) -> Result<()> {
     if !program.is_file() {
         bail!(
-            "Your own worker needs macOS: {} is missing",
-            program.display()
+            "Your own worker cannot hold its jobs: {} is missing{}",
+            program.display(),
+            if is_bubblewrap(program) {
+                "; install bubblewrap"
+            } else {
+                ""
+            }
         );
+    }
+    if is_bubblewrap(program) {
+        // Containers and some distributions refuse what it needs.
+        let tried = std::process::Command::new(program)
+            .args(NAMESPACES)
+            .args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"])
+            .args(["--", "/bin/sh", "-c", "test -e /proc/self"])
+            .output()
+            .with_context(|| format!("failed to start {}", program.display()))?;
+        if !tried.status.success() {
+            bail!(
+                "bubblewrap does not work on this machine: {}",
+                String::from_utf8_lossy(&tried.stderr).trim()
+            );
+        }
     }
     Ok(())
 }
+
+fn is_bubblewrap(program: &Path) -> bool {
+    program.file_name() == Some(OsStr::new("bwrap"))
+}
+
+/// The job sees only its own processes, and ends with the worker.
+const NAMESPACES: &[&str] = &[
+    "--die-with-parent",
+    "--unshare-user",
+    "--unshare-pid",
+    "--unshare-ipc",
+    // Otherwise a worker run by root gives the job the power to unmount.
+    "--cap-drop",
+    "ALL",
+    // Without it a job could type into the worker's terminal.
+    "--new-session",
+];
 
 /// `arguments` in the sandbox, with `work` as its folder. `folders` and
 /// `places` must exist already: the sandbox compares resolved paths.
@@ -101,11 +161,12 @@ pub(super) fn command<S: AsRef<OsStr>>(
     arguments: impl IntoIterator<Item = S>,
 ) -> Result<Command> {
     let mut command = Command::new(program);
-    command
-        .arg("-p")
-        .arg(profile(places, folders, temporary)?)
-        .args(arguments)
-        .current_dir(work);
+    if is_bubblewrap(program) {
+        command.args(mounts(places, folders, temporary)?).arg("--");
+    } else {
+        command.arg("-p").arg(profile(places, folders, temporary)?);
+    }
+    command.args(arguments).current_dir(work);
     for (key, _) in env::vars_os() {
         if is_private(&key.to_string_lossy()) {
             command.env_remove(key);
@@ -138,7 +199,117 @@ fn quoted(path: &Path) -> Result<String> {
     }
 }
 
-/// Later rules win over earlier ones.
+/// What the job sees of the machine on Linux. Later mounts cover earlier
+/// ones. Unlike a rule, a mount needs its place to exist.
+fn mounts(places: &Places, folders: &[&Path], temporary: &Path) -> Result<Vec<OsString>> {
+    let mut all: Vec<OsString> = NAMESPACES.iter().map(OsString::from).collect();
+    let mut mount = |kind: &str, paths: &[&Path]| {
+        all.push(kind.into());
+        all.extend(paths.iter().map(|path| path.as_os_str().to_owned()));
+    };
+    let root = Path::new("/");
+    mount("--ro-bind", &[root, root]);
+    mount("--dev", &[Path::new("/dev")]);
+    mount("--proc", &[Path::new("/proc")]);
+    // Programs that act for whoever reaches their socket listen in these
+    // (Docker, ssh-agent, D-Bus), and other jobs have their folders there.
+    // A socket elsewhere stays in reach: bubblewrap has no rule for them.
+    for path in ["/tmp", "/var/tmp", "/run"] {
+        if Path::new(path).is_dir() {
+            mount("--tmpfs", &[&Path::new(path).canonicalize()?]);
+        }
+    }
+    if let Ok(names) = Path::new("/etc/resolv.conf").canonicalize() {
+        if names.starts_with("/run") {
+            mount("--ro-bind", &[&names, &names]);
+        }
+    }
+
+    let mut open: Vec<PathBuf> = LINUX_CACHES
+        .iter()
+        .map(|name| places.home.join(name))
+        .chain(["registry", "git"].map(|name| places.cargo_home.join(name)))
+        .collect();
+    for path in &open {
+        create_dir_all(path)?;
+    }
+    for name in [".package-cache", ".package-cache-mutate", ".global-cache"] {
+        let path = places.cargo_home.join(name);
+        ensure_file(&path, "")?;
+        open.push(path);
+    }
+    open.extend(places.extra.iter().cloned());
+
+    // Pi replaces its sign-in with a new file next to it, so the folder is
+    // open and what else is in it is closed again.
+    create_dir_all(&places.pi_home)?;
+    for name in PI_SETTINGS {
+        ensure_file(&places.pi_home.join(name), "{}")?;
+    }
+    open.push(places.pi_home.clone());
+    for path in &open {
+        let path = resolved(path)?;
+        mount("--bind", &[&path, &path]);
+    }
+    for entry in fs::read_dir(&places.pi_home)? {
+        let entry = entry?;
+        if !is_sign_in(&entry.file_name().to_string_lossy()) {
+            let path = resolved(&places.pi_home)?.join(entry.file_name());
+            // A link leads to a place that is closed already.
+            if !entry.file_type()?.is_symlink() {
+                mount("--ro-bind", &[&path, &path]);
+            }
+        }
+    }
+
+    for name in PRIVATE {
+        // A missing one cannot appear: the folder above it is closed.
+        let Ok(path) = places.home.join(name).canonicalize() else {
+            continue;
+        };
+        if path.is_dir() {
+            mount("--tmpfs", &[&path]);
+        } else {
+            mount("--ro-bind", &[Path::new("/dev/null"), &path]);
+        }
+    }
+    for path in folders.iter().copied().chain([temporary]) {
+        let path = resolved(path)?;
+        mount("--bind", &[&path, &path]);
+    }
+    Ok(all)
+}
+
+fn resolved(path: &Path) -> Result<PathBuf> {
+    path.canonicalize()
+        .with_context(|| format!("{} cannot be given to the sandbox", path.display()))
+}
+
+fn create_dir_all(path: &Path) -> Result<()> {
+    fs::create_dir_all(path).with_context(|| format!("failed to create {}", path.display()))
+}
+
+fn ensure_file(path: &Path, content: &str) -> Result<()> {
+    if !path.exists() {
+        fs::write(path, content).with_context(|| format!("failed to create {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// What pi writes to renew its sign-in, as in [`profile`].
+fn is_sign_in(name: &str) -> bool {
+    name.starts_with("auth.json")
+        || name.starts_with(".pi-rs-auth-")
+        || name.starts_with(".tmp")
+        || name
+            .strip_prefix("chatgpt-")
+            .and_then(|rest| rest.split_once(".json"))
+            .is_some_and(|(kind, _)| {
+                !kind.is_empty() && kind.chars().all(|c| c.is_ascii_lowercase())
+            })
+}
+
+/// The rules for macOS. Later ones win over earlier ones.
 fn profile(places: &Places, folders: &[&Path], temporary: &Path) -> Result<String> {
     let mut text = String::from(
         "(version 1)\n(allow default)\n\

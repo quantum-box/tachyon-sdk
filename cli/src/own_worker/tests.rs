@@ -584,6 +584,107 @@ async fn the_sandbox_holds_on_this_mac() {
     }
 }
 
+/// The real boundary, where this machine has one.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_sandbox_holds_on_linux() {
+    let program = Path::new(sandbox::PROGRAM);
+    if let Err(error) = sandbox::check(program) {
+        // Continuous integration must not pass without looking.
+        assert!(
+            env::var_os("TACHYON_REQUIRE_SANDBOX").is_none(),
+            "{error:#}"
+        );
+        eprintln!("skipped: {error:#}");
+        return;
+    }
+    // Not in /tmp, which the job has one of its own of.
+    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    fs::create_dir_all(&target).unwrap();
+    let root = tempfile::tempdir_in(target).unwrap();
+    let home = root.path().join("home");
+    let pi_home = home.join(".pi-rs");
+    let worker = home.join(".tachyon/own-worker/w");
+    let work = worker.join("workspaces/1/work");
+    let temporary = tempfile::tempdir().unwrap();
+    for path in [
+        &work,
+        &pi_home.join("extensions"),
+        &home.join(".ssh"),
+        &home.join(".cargo/bin"),
+    ] {
+        fs::create_dir_all(path).unwrap();
+    }
+    for name in [
+        ".ssh/key",
+        ".netrc",
+        ".tachyon/token",
+        ".tachyon/own-worker/w/other",
+        ".pi-rs/auth.json",
+    ] {
+        fs::write(home.join(name), "secret").unwrap();
+    }
+    // Where the sockets of Docker and ssh-agent are, next to other jobs.
+    let others = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = others.path().join("socket");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let places = sandbox::Places {
+        cargo_home: home.join(".cargo"),
+        pi_home,
+        extra: vec![],
+        home: home.clone(),
+    };
+    let run = |line: String| {
+        let mut command = sandbox::command(
+            program,
+            &places,
+            &work,
+            &[&work],
+            temporary.path(),
+            ["/bin/sh", "-c", &line],
+        )
+        .unwrap();
+        command.env("HOME", &home);
+        async move { command.output().await.unwrap().status.success() }
+    };
+    for open in [
+        "echo x > file && cat file",
+        "echo x > \"$TMPDIR/file\"",
+        "echo x > \"$HOME/.cargo/registry/file\"",
+        "echo x > \"$HOME/.cache/uv/file\"",
+        "git init -q repository",
+        // Pi renews its sign-in.
+        "cat \"$HOME/.pi-rs/auth.json\" && cd \"$HOME/.pi-rs\" && echo new > .tmp1 && mv .tmp1 auth.json",
+        "getent hosts localhost",
+    ] {
+        assert!(run(open.to_string()).await, "{open}");
+    }
+    assert_eq!(
+        fs::read_to_string(home.join(".pi-rs/auth.json")).unwrap(),
+        "new\n"
+    );
+    let outside = std::process::id();
+    for closed in [
+        "echo x > \"$HOME/file\"".to_string(),
+        "echo x > \"$HOME/.cargo/bin/file\"".into(),
+        "echo x > \"$HOME/.pi-rs/settings.json\"".into(),
+        "rm \"$HOME/.pi-rs/models.json\"".into(),
+        "mv \"$HOME/.pi-rs/settings.json\" \"$HOME/.pi-rs/old\"".into(),
+        "echo x > \"$HOME/.pi-rs/extensions/file\"".into(),
+        "mv \"$HOME/.pi-rs/extensions\" \"$HOME/.pi-rs/old\"".into(),
+        "cat \"$HOME/.ssh/key\"".into(),
+        "grep . \"$HOME/.netrc\"".into(),
+        "cat \"$HOME/.tachyon/token\"".into(),
+        "cat \"$HOME/.tachyon/own-worker/w/other\"".into(),
+        format!("test -S {}", socket.display()),
+        "test -S /run/docker.sock || test -S /var/run/docker.sock".into(),
+        format!("kill -0 {outside}"),
+        "umount \"$HOME/.ssh\"".into(),
+    ] {
+        assert!(!run(closed.clone()).await, "{closed}");
+    }
+}
+
 /// Calls the owner's model.
 #[cfg(target_os = "macos")]
 #[tokio::test]
