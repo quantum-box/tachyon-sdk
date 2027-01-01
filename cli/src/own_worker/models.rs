@@ -55,13 +55,26 @@ pub(super) fn for_job(settings: &Settings, job: &Job) -> Result<PiModel> {
     let choice = Choice::deserialize(asked)
         .map_err(|_| anyhow!("This worker does not know the model the job asks for; update it"))?;
     match choice.service {
-        Service::Machine => Ok(settings.model.clone()),
+        // The setting may have changed since the job was asked for.
+        Service::Machine if own_model(settings).as_deref() == Some(&choice.model) => {
+            Ok(settings.model.clone())
+        }
+        Service::Machine => bail!(
+            "This machine is no longer set to the model the job asks for; \
+             start new work to use the one it has now"
+        ),
         Service::Chatgpt if is_model_name(&choice.model) => Ok(PiModel {
             provider: Some(CHATGPT_PROVIDER.to_string()),
             model: Some(choice.model),
         }),
         Service::Chatgpt => bail!("The job asks for a model with an invalid name"),
     }
+}
+
+/// The model the worker, or else pi, is set to.
+fn own_model(settings: &Settings) -> Option<String> {
+    let own = settings.model.model.clone();
+    own.or_else(|| sign_in::default_model(&settings.places.pi_home))
 }
 
 /// What the owner can choose from, the one to use by default first.
@@ -84,8 +97,7 @@ pub(super) async fn offered(settings: &Settings) -> Vec<Choice> {
             model,
         }));
     }
-    let own = settings.model.model.clone();
-    if let Some(model) = own.or_else(|| sign_in::default_model(pi_home)) {
+    if let Some(model) = own_model(settings) {
         offered.push(Choice {
             service: Service::Machine,
             model,

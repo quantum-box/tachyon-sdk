@@ -649,6 +649,8 @@ async fn a_model_it_does_not_know_is_not_replaced() {
         json!({ "service": "chatgpt", "model": "--mode" }),
         json!({ "service": "chatgpt", "model": "a b" }),
         json!({ "service": "chatgpt", "model": "" }),
+        // What the machine was set to before.
+        json!({ "service": "machine", "model": "m-0" }),
         json!("gpt-6.2-sol"),
     ] {
         host.work(&asks_for(unknown)).await.unwrap_err();
