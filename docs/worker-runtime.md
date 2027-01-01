@@ -54,6 +54,10 @@ PI_RS_HOME=~/.tachyon/own-worker/<worker-id>/pi pi auth login openai-chatgpt
 Besides the sign-in, only `settings.json` and `models.json` stay in that
 folder: the worker clears the rest before each job.
 
+A container that hides part of `/proc`, such as a Kubernetes Pod, works too. A
+job there can read the names and arguments of the other processes in it, but not
+their environment, memory or files.
+
 ```sh
 # Run while the shell is open
 tachyon worker own run --repo acme/app --repo acme/web --jobs 3
