@@ -722,6 +722,13 @@ async fn the_sandbox_holds_on_linux() {
         format!("test -S {}", socket.display()),
         "test -S /run/docker.sock || test -S /var/run/docker.sock".into(),
         format!("kill -0 {outside}"),
+        // Also where the job sees the machine's /proc.
+        format!("cat /proc/{outside}/environ"),
+        format!("ls /proc/{outside}/root/"),
+        format!(
+            "cat /proc/{outside}/root{}",
+            home.join(".ssh/key").display()
+        ),
         "umount \"$HOME/.ssh\"".into(),
     ] {
         assert!(!run(closed.clone()).await, "{closed}");

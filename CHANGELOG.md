@@ -8,6 +8,9 @@
   run under bubblewrap (`bwrap`) there, with the same limits as on a Mac except
   that local sockets outside `/tmp` and `/run` stay in reach. The worker has its
   own home of pi there, `~/.tachyon/own-worker/<worker-id>/pi`.
+- `tachyon worker own run` works in a container that hides part of `/proc`, as
+  Kubernetes does. A job there sees the names and arguments of the worker's
+  other processes, but not their environment, memory or files.
 
 ### Fixed
 

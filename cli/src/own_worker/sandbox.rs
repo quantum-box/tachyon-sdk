@@ -125,28 +125,49 @@ pub(super) fn check(program: &Path) -> Result<()> {
         );
     }
     if is_bubblewrap(program) {
-        // Containers and some distributions refuse what it needs.
-        let tried = std::process::Command::new(program)
-            .args(NAMESPACES)
-            .args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"])
-            .args(["--", "/bin/sh", "-c", "test -e /proc/self"])
-            .output()
-            .with_context(|| format!("failed to start {}", program.display()))?;
-        if !tried.status.success() {
-            bail!(
-                "bubblewrap does not work on this machine: {}",
-                String::from_utf8_lossy(&tried.stderr).trim()
-            );
-        }
+        has_own_proc(program)?;
     }
     Ok(())
+}
+
+/// Whether the job can have a `/proc` of its own. A container that hides part of `/proc`, as
+/// Kubernetes does, refuses a new one. There the job keeps the machine's, for
+/// reading. It then sees the names and arguments of the worker's other
+/// processes, but not their environment, memory, files or folders: the kernel
+/// closes those to another user namespace, which is tried here.
+fn has_own_proc(program: &Path) -> Result<bool> {
+    let try_with = |mounts: &[&str], line: &str| {
+        std::process::Command::new(program)
+            .args(NAMESPACES)
+            .args(["--ro-bind", "/", "/", "--dev", "/dev"])
+            .args(mounts)
+            .args(["--", "/bin/sh", "-c", line, "sh"])
+            .arg(std::process::id().to_string())
+            .output()
+            .with_context(|| format!("failed to start {}", program.display()))
+    };
+    let own = try_with(&["--proc", "/proc"], "test -e /proc/self")?;
+    if own.status.success() {
+        return Ok(true);
+    }
+    let shared = try_with(
+        &[],
+        "test -e /proc/self && ! cat /proc/$1/environ && ! ls /proc/$1/root/",
+    )?;
+    if shared.status.success() {
+        return Ok(false);
+    }
+    bail!(
+        "bubblewrap does not work on this machine: {}",
+        String::from_utf8_lossy(&own.stderr).trim()
+    );
 }
 
 fn is_bubblewrap(program: &Path) -> bool {
     program.file_name() == Some(OsStr::new("bwrap"))
 }
 
-/// The job sees only its own processes, and ends with the worker.
+/// The job reaches only its own processes, and ends with the worker.
 const NAMESPACES: &[&str] = &[
     "--die-with-parent",
     "--unshare-user",
@@ -171,7 +192,9 @@ pub(super) fn command<S: AsRef<OsStr>>(
 ) -> Result<Command> {
     let mut command = Command::new(program);
     if is_bubblewrap(program) {
-        command.args(mounts(places, folders, temporary)?).arg("--");
+        command
+            .args(mounts(places, folders, temporary, has_own_proc(program)?)?)
+            .arg("--");
         command.env("PI_RS_HOME", &places.pi_home);
     } else {
         command.arg("-p").arg(profile(places, folders, temporary)?);
@@ -214,7 +237,12 @@ fn quoted(path: &Path) -> Result<String> {
 
 /// What the job sees of the machine on Linux. Later mounts cover earlier
 /// ones. Unlike a rule, a mount needs its place to exist.
-fn mounts(places: &Places, folders: &[&Path], temporary: &Path) -> Result<Vec<OsString>> {
+fn mounts(
+    places: &Places,
+    folders: &[&Path],
+    temporary: &Path,
+    own_proc: bool,
+) -> Result<Vec<OsString>> {
     let mut all: Vec<OsString> = NAMESPACES.iter().map(OsString::from).collect();
     let mut mount = |kind: &str, paths: &[&Path]| {
         all.push(kind.into());
@@ -223,7 +251,9 @@ fn mounts(places: &Places, folders: &[&Path], temporary: &Path) -> Result<Vec<Os
     let root = Path::new("/");
     mount("--ro-bind", &[root, root]);
     mount("--dev", &[Path::new("/dev")]);
-    mount("--proc", &[Path::new("/proc")]);
+    if own_proc {
+        mount("--proc", &[Path::new("/proc")]);
+    }
     // Programs that act for whoever reaches their socket listen in these
     // (Docker, ssh-agent, D-Bus), and other jobs have their folders there.
     // A socket elsewhere stays in reach: bubblewrap has no rule for them.
