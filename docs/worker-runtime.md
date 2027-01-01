@@ -68,6 +68,9 @@ For each job the worker:
    Your checkouts are not read or changed.
 2. Runs pi on that copy, in a macOS sandbox, with your toolchain. Pi uses the
    provider and model you set it to; `--provider` and `--model` choose others.
+   A job can name a model of the ChatGPT plan pi is signed in to, and then
+   runs on that one or fails: another model never takes its place. The worker
+   tells Tachyon Cloud the names of these models when it starts.
 3. Commits what changed, pushes `tachyon/<job id>`, and opens a draft pull
    request with your `gh` sign-in. It never pushes another branch or merges.
 

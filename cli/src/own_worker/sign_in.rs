@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::path::Path;
 use tokio::process::Command;
 
-use super::{output, Settings};
+use super::output;
 
 /// Shorter values of the sign-in are not secrets (`null`, a mode name).
 const SECRET_MIN_LEN: usize = 20;
@@ -19,12 +19,22 @@ fn read(pi_home: &Path, name: &str) -> Result<Value> {
     serde_json::from_slice(&content).with_context(|| format!("pi's {name} is not JSON"))
 }
 
+/// Whether pi is signed in to `provider`.
+pub(super) fn has(pi_home: &Path, provider: &str) -> bool {
+    read(pi_home, "auth.json").is_ok_and(|saved| saved[provider].is_object())
+}
+
+/// The model pi is set to.
+pub(super) fn default_model(pi_home: &Path) -> Option<String> {
+    let settings = read(pi_home, "settings.json").ok()?;
+    settings["defaultModel"].as_str().map(str::to_string)
+}
+
 /// The key of the model when pi is set to ask a program for it (`!command`).
 /// Such a program reads the keychain or a vault, which a job cannot.
-pub(super) async fn model_key(settings: &Settings) -> Result<Option<String>> {
-    let home = &settings.places.pi_home;
-    let provider = match &settings.provider {
-        Some(name) => name.clone(),
+pub(super) async fn model_key(home: &Path, provider: Option<&str>) -> Result<Option<String>> {
+    let provider = match provider {
+        Some(name) => name.to_string(),
         None => match read(home, "settings.json")?["defaultProvider"].as_str() {
             Some(name) => name.to_string(),
             None => return Ok(None),

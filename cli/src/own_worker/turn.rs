@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
-use super::{clip, sandbox, Settings, TEXT_BYTES};
+use super::{clip, models::PiModel, sandbox, Settings, TEXT_BYTES};
 
 /// Events kept for the job's page. The API refuses more than 1 MiB.
 const EVENT_LIMIT: usize = 300;
@@ -147,7 +147,7 @@ impl Drop for Group {
     }
 }
 
-fn arguments(settings: &Settings, session: &Path, prompt: &str) -> Vec<String> {
+fn arguments(model: &PiModel, session: &Path, prompt: &str) -> Vec<String> {
     let mut arguments: Vec<String> = [
         "--offline",
         "--session",
@@ -163,10 +163,7 @@ fn arguments(settings: &Settings, session: &Path, prompt: &str) -> Vec<String> {
     ]
     .map(String::from)
     .to_vec();
-    for (name, value) in [
-        ("--provider", &settings.provider),
-        ("--model", &settings.model),
-    ] {
+    for (name, value) in [("--provider", &model.provider), ("--model", &model.model)] {
         if let Some(value) = value {
             arguments.extend([name.to_string(), value.clone()]);
         }
@@ -180,6 +177,7 @@ fn arguments(settings: &Settings, session: &Path, prompt: &str) -> Vec<String> {
 /// and `key` the model's when pi cannot get it by itself there.
 pub(super) async fn run(
     settings: &Settings,
+    model: &PiModel,
     prompt: &str,
     work: &Path,
     session: &Path,
@@ -197,7 +195,7 @@ pub(super) async fn run(
         work,
         &[work, sessions],
         temporary.path(),
-        std::iter::once(program).chain(arguments(settings, session, prompt)),
+        std::iter::once(program).chain(arguments(model, session, prompt)),
     )?;
     if let Some(key) = key {
         // Not an argument: every program on the machine can list those.

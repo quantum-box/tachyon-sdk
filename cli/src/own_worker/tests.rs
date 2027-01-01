@@ -89,8 +89,10 @@ echo https://github.com/acme/app/pull/7"#,
             worker_id: "own-mac".into(),
             repositories: vec!["acme/app".into()],
             parallel: 2,
-            provider: None,
-            model: Some("m-1".into()),
+            model: models::PiModel {
+                provider: None,
+                model: Some("m-1".into()),
+            },
             timeout: Duration::from_secs(60),
             keep: Duration::from_secs(7 * 86_400),
             root: at("state"),
@@ -616,4 +618,76 @@ async fn a_new_worker_waits_for_the_old_one_to_stop() {
     assert!(stopped);
     assert_eq!(asked, 3);
     assert!(!wait_until(Duration::ZERO, || std::future::ready(false)).await);
+}
+
+fn asks_for(model: Value) -> Job {
+    let mut job = job();
+    job.metadata["model"] = model;
+    job
+}
+
+#[tokio::test]
+async fn a_job_runs_on_the_model_it_names() {
+    let host = Host::new(ANSWER).await;
+    let chosen = asks_for(json!({ "service": "chatgpt", "model": "gpt-6.2-sol" }));
+    host.work(&chosen).await.unwrap();
+    let pi = host.read("pi-args");
+    assert!(pi.contains("--provider\nopenai-chatgpt\n--model\ngpt-6.2-sol\n"));
+
+    let own = asks_for(json!({ "service": "machine", "model": "m-1" }));
+    assert_eq!(
+        models::for_job(&host.settings, &own).unwrap(),
+        host.settings.model
+    );
+}
+
+#[tokio::test]
+async fn a_model_it_does_not_know_is_not_replaced() {
+    let host = Host::new(ANSWER).await;
+    for unknown in [
+        json!({ "service": "other", "model": "m" }),
+        json!({ "service": "chatgpt", "model": "--mode" }),
+        json!({ "service": "chatgpt", "model": "a b" }),
+        json!({ "service": "chatgpt", "model": "" }),
+        json!("gpt-6.2-sol"),
+    ] {
+        host.work(&asks_for(unknown)).await.unwrap_err();
+    }
+    assert!(!host.root.path().join("pi-args").exists(), "pi never ran");
+}
+
+#[tokio::test]
+async fn the_plan_it_is_signed_in_to_is_offered_first() {
+    let host = Host::new(ANSWER).await;
+    let names = |offered: Vec<models::Choice>| -> Vec<String> {
+        offered.into_iter().map(|choice| choice.model).collect()
+    };
+    fs::create_dir_all(&host.settings.places.home).unwrap();
+    // Without Codex it knows one model of the plan.
+    let offered = names(models::offered(&host.settings).await);
+    assert_eq!(offered, ["gpt-6.3-astra", "m-1"]);
+
+    script(
+        &host.settings.codex,
+        r#"[ "$1" = app-server ]
+read -r line; echo '{"id":1,"result":{}}'
+read -r line
+read -r line; case "$line" in *model/list*) ;; *) exit 1;; esac
+echo '{"id":2,"result":{"data":[
+  {"model":"old","hidden":true},
+  {"model":"gpt-6.2-sol"},
+  {"model":"gpt-6.3-astra","isDefault":true}]}}' | tr -d '\n'
+echo
+cat > /dev/null"#,
+    );
+    let offered = models::offered(&host.settings).await;
+    let told = json!(offered);
+    assert_eq!(
+        told[0],
+        json!({ "service": "chatgpt", "model": "gpt-6.3-astra" })
+    );
+    assert_eq!(names(offered), ["gpt-6.3-astra", "gpt-6.2-sol", "m-1"]);
+
+    fs::write(host.settings.places.pi_home.join("auth.json"), "{}").unwrap();
+    assert_eq!(names(models::offered(&host.settings).await), ["m-1"]);
 }

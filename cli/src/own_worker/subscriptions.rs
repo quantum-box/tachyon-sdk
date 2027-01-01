@@ -159,7 +159,11 @@ async fn call(
 }
 
 /// Asks `codex app-server`, the interface Codex gives to other programs.
-async fn chatgpt(settings: &Settings) -> Result<Vec<Limit>> {
+pub(super) async fn ask_codex(
+    settings: &Settings,
+    method: &str,
+    params: Option<Value>,
+) -> Result<Value> {
     let mut server = Command::new(&settings.codex)
         .arg("app-server")
         .current_dir(&settings.places.home)
@@ -180,12 +184,19 @@ async fn chatgpt(settings: &Settings) -> Result<Vec<Limit>> {
     }}});
     call(&mut input, &mut lines, &hello).await?;
     input.write_all(b"{\"method\":\"initialized\"}\n").await?;
-    let question = json!({ "id": 2, "method": "account/rateLimits/read" });
-    let mut answer = call(&mut input, &mut lines, &question).await?;
+    let mut question = json!({ "id": 2, "method": method });
+    if let Some(params) = params {
+        question["params"] = params;
+    }
+    let answer = call(&mut input, &mut lines, &question).await?;
     // The end of its input stops the server, also behind a wrapper script.
     drop(input);
     let _ = tokio::time::timeout(Duration::from_secs(3), server.wait()).await;
+    Ok(answer)
+}
 
+async fn chatgpt(settings: &Settings) -> Result<Vec<Limit>> {
+    let mut answer = ask_codex(settings, "account/rateLimits/read", None).await?;
     let limits: RateLimits = serde_json::from_value(answer["rateLimits"].take())
         .context("codex answered in an unknown form")?;
     [limits.primary, limits.secondary]

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- `tachyon worker own` runs each job on the model that the job names, and tells
+  Tachyon Cloud which models the machine offers: those of the ChatGPT plan pi is
+  signed in to, and the one the worker is set to.
+
 ## tachyon-cli-v0.6.117
 
 ### Added

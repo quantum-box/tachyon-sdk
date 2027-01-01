@@ -32,6 +32,7 @@ use crate::auth;
 use crate::client::{http_error_status, ApiClient};
 use crate::worker_cli::{default_worker_id, hostname, system_info};
 
+mod models;
 mod sandbox;
 mod sign_in;
 mod subscriptions;
@@ -180,8 +181,8 @@ struct Settings {
     worker_id: String,
     repositories: Vec<String>,
     parallel: usize,
-    provider: Option<String>,
-    model: Option<String>,
+    /// For a job that names no model.
+    model: models::PiModel,
     timeout: Duration,
     keep: Duration,
     /// Clones and job directories. Only this worker writes here.
@@ -227,8 +228,10 @@ impl Settings {
             worker_id,
             repositories: args.repositories.clone(),
             parallel: args.jobs as usize,
-            provider: args.provider.clone(),
-            model: args.model.clone(),
+            model: models::PiModel {
+                provider: args.provider.clone(),
+                model: args.model.clone(),
+            },
             timeout: Duration::from_secs(args.timeout_minutes * 60),
             keep: Duration::from_secs(args.keep_days * 24 * 60 * 60),
             places: sandbox::Places {
@@ -426,7 +429,7 @@ impl Cloud {
                     "capabilities": [PROVIDER],
                     "max_concurrent_jobs": settings.parallel,
                     "version": env!("CARGO_PKG_VERSION"),
-                    "system_info": described(settings),
+                    "system_info": described(settings, models::offered(settings).await),
                     "own": true,
                 }),
             )
@@ -505,13 +508,15 @@ impl Cloud {
     }
 }
 
-/// The repositories tell the owner's Bot what it can ask this machine for.
-fn described(settings: &Settings) -> Value {
+/// The repositories and the models tell the owner's Bot what it can ask this
+/// machine for.
+fn described(settings: &Settings, models: Vec<models::Choice>) -> Value {
     let mut info = json!(system_info());
     if !info.is_object() {
         info = json!({});
     }
     info["repositories"] = json!(settings.repositories);
+    info["models"] = json!(models);
     info
 }
 
@@ -780,6 +785,7 @@ async fn work(settings: &Settings, shared: &Shared, job: &Job) -> Result<Done> {
     let dir = settings.job_dir(&job.coding_job_id);
     fs::create_dir_all(&dir)?;
     let repository = admit(settings, job)?;
+    let model = models::for_job(settings, job)?;
     let id = workspace_id(job);
     let _busy = shared.enter(id)?;
     fs::write(dir.join("workspace"), id)?;
@@ -803,10 +809,11 @@ async fn work(settings: &Settings, shared: &Shared, job: &Job) -> Result<Done> {
 
     // Pi may renew the sign-in while it works.
     let mut secrets = sign_in::secrets(&settings.places.pi_home)?;
-    let key = sign_in::model_key(settings).await?;
+    let key = sign_in::model_key(&settings.places.pi_home, model.provider.as_deref()).await?;
     secrets.extend(key.clone());
     let turn = turn::run(
         settings,
+        &model,
         &job.prompt,
         &checkout.work,
         &workspace.session(),
