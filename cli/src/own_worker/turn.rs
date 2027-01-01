@@ -18,7 +18,9 @@ You work alone in a fresh clone of the repository; nobody answers questions \
 while you work. Decide what is needed, make the change, and run the checks \
 that the repository asks for. You can write only in this folder, in $TMPDIR \
 and in the build caches. Leave your changes in the working tree: do not \
-commit, push or open a pull request, the machine does that after you end. \
+commit, push or open a pull request, the machine does all of that after you \
+end. When the request asks for a pull request, that is how it gets one: do \
+not try it, and do not call it missing. \
 End with a short summary, in the language of the request, of what you \
 changed, what you checked and what is left. Write the last line of it as \
 `Title: ` and a title of at most 70 characters for the pull request, in the \
