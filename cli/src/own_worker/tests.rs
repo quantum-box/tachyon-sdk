@@ -602,3 +602,16 @@ async fn pi_makes_a_change_and_continues_it_on_this_mac() {
         "{file}"
     );
 }
+
+#[tokio::test]
+async fn a_new_worker_waits_for_the_old_one_to_stop() {
+    let mut asked = 0;
+    let stopped = wait_until(Duration::from_secs(5), || {
+        asked += 1;
+        std::future::ready(asked == 3)
+    })
+    .await;
+    assert!(stopped);
+    assert_eq!(asked, 3);
+    assert!(!wait_until(Duration::ZERO, || std::future::ready(false)).await);
+}

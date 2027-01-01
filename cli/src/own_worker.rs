@@ -1227,6 +1227,40 @@ async fn launchctl(args: &[&OsStr]) -> Result<()> {
     Ok(())
 }
 
+/// Unloads the background worker and waits until launchd has let go of it.
+/// `bootout` returns while the old process is still stopping, and a
+/// `bootstrap` in that time fails and leaves no worker at all.
+async fn unload(service: &str) -> Result<()> {
+    // Fails when nothing is loaded.
+    let _ = launchctl(&["bootout".as_ref(), service.as_ref()]).await;
+    let gone = wait_until(Duration::from_secs(60), || async {
+        launchctl(&["print".as_ref(), service.as_ref()])
+            .await
+            .is_err()
+    })
+    .await;
+    if !gone {
+        bail!("the background worker is still stopping; run this again in a minute");
+    }
+    Ok(())
+}
+
+/// Whether `ready` came true within `limit`.
+async fn wait_until<F, R>(limit: Duration, mut ready: F) -> bool
+where
+    F: FnMut() -> R,
+    R: std::future::Future<Output = bool>,
+{
+    let end = tokio::time::Instant::now() + limit;
+    while !ready().await {
+        if tokio::time::Instant::now() >= end {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    true
+}
+
 async fn launch_domain() -> Result<String> {
     let uid = output(Command::new("id").arg("-u")).await?;
     Ok(format!("gui/{}", uid.trim()))
@@ -1253,8 +1287,7 @@ async fn install(args: &RunArgs, tenant_id: &str, profile: &str) -> Result<()> {
     )?;
     let domain = launch_domain().await?;
     let service = format!("{domain}/{LAUNCHD_LABEL}");
-    // Fails when nothing is loaded yet.
-    let _ = launchctl(&["bootout".as_ref(), service.as_ref()]).await;
+    unload(&service).await?;
     launchctl(&["bootstrap".as_ref(), domain.as_ref(), path.as_ref()])
         .await
         .context("failed to start the background worker")?;
@@ -1267,7 +1300,7 @@ async fn install(args: &RunArgs, tenant_id: &str, profile: &str) -> Result<()> {
 async fn uninstall() -> Result<()> {
     require_macos()?;
     let service = format!("{}/{LAUNCHD_LABEL}", launch_domain().await?);
-    let _ = launchctl(&["bootout".as_ref(), service.as_ref()]).await;
+    unload(&service).await?;
     let path = launch_agent_path()?;
     if path.exists() {
         fs::remove_file(path)?;
