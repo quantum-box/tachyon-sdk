@@ -14,6 +14,8 @@
   refused the lock files pi takes for it, so turns failed once the access token
   had expired.
 - A job of `tachyon worker own` can no longer read the sign-in of the CLI.
+- `mise run` works in a job of `tachyon worker own`. Mise could not record the
+  clone's settings, so a repository's own checks did not start.
 
 ## tachyon-cli-v0.6.118
 

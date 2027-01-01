@@ -179,7 +179,10 @@ pub(super) fn command<S: AsRef<OsStr>>(
         .env("TMPDIR", temporary)
         .env("GIT_TERMINAL_PROMPT", "0")
         // The clone is new to mise, which would otherwise stop to ask.
-        .env("MISE_TRUSTED_CONFIG_PATHS", work);
+        .env("MISE_TRUSTED_CONFIG_PATHS", work)
+        // It records the clone's settings and fails where it cannot. What a
+        // job has it trust must not last, so each has a record of its own.
+        .env("MISE_STATE_DIR", temporary.join("mise"));
     Ok(command)
 }
 

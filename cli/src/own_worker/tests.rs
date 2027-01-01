@@ -525,7 +525,10 @@ async fn on_this_mac() -> Host {
     };
     host.settings.sandbox = sandbox::PROGRAM.into();
     host.settings.pi = "pi".into();
-    host.settings.model = None;
+    host.settings.model = models::PiModel {
+        provider: None,
+        model: None,
+    };
     host
 }
 
@@ -563,6 +566,7 @@ async fn the_sandbox_holds_on_this_mac() {
         "echo x > \"$TMPDIR/file\"",
         "curl -sSf -o /dev/null https://github.com",
         "git init -q repository",
+        "mkdir -p \"$MISE_STATE_DIR/trusted-configs\" && ln -s . \"$MISE_STATE_DIR/link\"",
     ] {
         assert!(run(open).await, "{open}");
     }
@@ -656,6 +660,7 @@ async fn the_sandbox_holds_on_linux() {
         "echo x > \"$HOME/.cargo/registry/file\"",
         "echo x > \"$HOME/.cache/uv/file\"",
         "git init -q repository",
+        "mkdir -p \"$MISE_STATE_DIR/trusted-configs\" && ln -s . \"$MISE_STATE_DIR/link\"",
         // Pi renews its sign-in.
         "cat \"$HOME/.pi-rs/auth.json\" && cd \"$HOME/.pi-rs\" && echo new > .tmp1 && mv .tmp1 auth.json",
         "echo x >> \"$HOME/.pi-rs/chatgpt-refresh.lock\"",
