@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## tachyon-cli-v0.6.118
+
 ### Added
 
 - `tachyon worker own` runs each job on the model that the job names, and tells
