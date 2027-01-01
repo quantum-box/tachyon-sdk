@@ -16,17 +16,18 @@ fn machine(codex: Option<&str>, agy: Option<&str>) -> (tempfile::TempDir, Arc<Se
     };
     let home = root.path().to_path_buf();
     let settings = Settings {
+        key_programs: vec![],
         worker_id: "own-mac".into(),
         repositories: vec![],
         parallel: 1,
-        provider: None,
-        model: None,
+        model: models::PiModel::default(),
         timeout: Duration::from_secs(60),
         keep: Duration::from_secs(60),
         root: home.join("state"),
         places: sandbox::Places {
             cargo_home: home.join(".cargo"),
             pi_home: home.join(".pi-rs"),
+            private: vec![],
             extra: vec![],
             home,
         },

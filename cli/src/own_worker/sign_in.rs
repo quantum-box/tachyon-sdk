@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::path::Path;
 use tokio::process::Command;
 
-use super::{output, Settings};
+use super::output;
 
 /// Shorter values of the sign-in are not secrets (`null`, a mode name).
 const SECRET_MIN_LEN: usize = 20;
@@ -19,12 +19,38 @@ fn read(pi_home: &Path, name: &str) -> Result<Value> {
     serde_json::from_slice(&content).with_context(|| format!("pi's {name} is not JSON"))
 }
 
+/// Whether pi is signed in to `provider`.
+pub(super) fn has(pi_home: &Path, provider: &str) -> bool {
+    read(pi_home, "auth.json").is_ok_and(|saved| saved[provider].is_object())
+}
+
+/// The model pi is set to.
+pub(super) fn default_model(pi_home: &Path) -> Option<String> {
+    let settings = read(pi_home, "settings.json").ok()?;
+    settings["defaultModel"].as_str().map(str::to_string)
+}
+
+/// The programs that `auth.json` names for a key. A job can write that file,
+/// so the worker starts only those that were in it when it began.
+pub(super) fn programs(pi_home: &Path) -> Result<Vec<String>> {
+    let saved = read(pi_home, "auth.json")?;
+    let keys = saved.as_object().into_iter().flat_map(|all| all.values());
+    Ok(keys
+        .filter_map(|saved| saved["key"].as_str())
+        .filter(|key| key.starts_with('!'))
+        .map(str::to_string)
+        .collect())
+}
+
 /// The key of the model when pi is set to ask a program for it (`!command`).
 /// Such a program reads the keychain or a vault, which a job cannot.
-pub(super) async fn model_key(settings: &Settings) -> Result<Option<String>> {
-    let home = &settings.places.pi_home;
-    let provider = match &settings.provider {
-        Some(name) => name.clone(),
+pub(super) async fn model_key(
+    home: &Path,
+    provider: Option<&str>,
+    programs: &[String],
+) -> Result<Option<String>> {
+    let provider = match provider {
+        Some(name) => name.to_string(),
         None => match read(home, "settings.json")?["defaultProvider"].as_str() {
             Some(name) => name.to_string(),
             None => return Ok(None),
@@ -35,6 +61,11 @@ pub(super) async fn model_key(settings: &Settings) -> Result<Option<String>> {
     let configured = if saved["key"].is_string() {
         if saved["literal"] == true {
             return Ok(None);
+        }
+        if let Some(key) = saved["key"].as_str().filter(|key| key.starts_with('!')) {
+            if !programs.iter().any(|known| known == key) {
+                bail!("the program that gives pi its {provider} key is new; if you set it, restart the worker");
+            }
         }
         saved["key"].clone()
     } else {

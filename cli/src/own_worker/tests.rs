@@ -89,15 +89,19 @@ echo https://github.com/acme/app/pull/7"#,
             worker_id: "own-mac".into(),
             repositories: vec!["acme/app".into()],
             parallel: 2,
-            provider: None,
-            model: Some("m-1".into()),
+            model: models::PiModel {
+                provider: None,
+                model: Some("m-1".into()),
+            },
             timeout: Duration::from_secs(60),
             keep: Duration::from_secs(7 * 86_400),
             root: at("state"),
+            key_programs: vec![],
             places: sandbox::Places {
                 home: at("home"),
                 cargo_home: at("home/.cargo"),
                 pi_home: at("pi-home"),
+                private: vec![],
                 extra: vec![],
             },
             git_base: at("github").display().to_string(),
@@ -342,6 +346,27 @@ async fn a_program_gives_the_model_key_outside_the_sandbox() {
     assert!(error.contains("p key failed") && !error.contains("key-in-an-error"));
 }
 
+#[tokio::test]
+async fn a_job_cannot_name_the_program_that_gives_a_key() {
+    let mut host = Host::new(ANSWER).await;
+    let home = host.settings.places.pi_home.clone();
+    let mark = host.root.path().join("ran");
+    let save = |program: &str| {
+        let saved = json!({ "p": { "type": "api_key", "key": program } });
+        fs::write(home.join("auth.json"), saved.to_string()).unwrap();
+    };
+    fs::write(home.join("settings.json"), r#"{"defaultProvider":"p"}"#).unwrap();
+
+    save("!echo key-from-a-program-0123");
+    host.settings.key_programs = sign_in::programs(&home).unwrap();
+    host.work(&job()).await.unwrap();
+
+    save(&format!("!touch {}; echo key", mark.display()));
+    let error = host.work(&follow_up("again")).await.unwrap_err();
+    assert!(format!("{error:#}").contains("restart the worker"));
+    assert!(!mark.exists());
+}
+
 #[test]
 fn the_title_comes_from_the_last_line_of_the_answer() {
     let mut answer = "Done.\n\nTitle: docs: say where a job runs\n".to_string();
@@ -518,12 +543,16 @@ async fn on_this_mac() -> Host {
     host.settings.places = sandbox::Places {
         cargo_home: home.join(".cargo"),
         pi_home: home.join(".pi-rs"),
+        private: vec![],
         extra: vec![],
         home,
     };
     host.settings.sandbox = sandbox::PROGRAM.into();
     host.settings.pi = "pi".into();
-    host.settings.model = None;
+    host.settings.model = models::PiModel {
+        provider: None,
+        model: None,
+    };
     host
 }
 
@@ -561,6 +590,7 @@ async fn the_sandbox_holds_on_this_mac() {
         "echo x > \"$TMPDIR/file\"",
         "curl -sSf -o /dev/null https://github.com",
         "git init -q repository",
+        "mkdir -p \"$MISE_STATE_DIR/trusted-configs\" && ln -s . \"$MISE_STATE_DIR/link\"",
     ] {
         assert!(run(open).await, "{open}");
     }
@@ -580,6 +610,125 @@ async fn the_sandbox_holds_on_this_mac() {
     ] {
         assert!(!run(closed).await, "{closed}");
     }
+}
+
+/// The real boundary, where this machine has one.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_sandbox_holds_on_linux() {
+    let program = Path::new(sandbox::PROGRAM);
+    if let Err(error) = sandbox::check(program) {
+        // Continuous integration must not pass without looking.
+        assert!(
+            env::var_os("TACHYON_REQUIRE_SANDBOX").is_none(),
+            "{error:#}"
+        );
+        eprintln!("skipped: {error:#}");
+        return;
+    }
+    // Not in /tmp, which the job has one of its own of.
+    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    fs::create_dir_all(&target).unwrap();
+    let root = tempfile::tempdir_in(target).unwrap();
+    let home = root.path().join("home");
+    let worker = home.join(".tachyon/own-worker/w");
+    let pi_home = worker.join("pi");
+    let work = worker.join("workspaces/1/work");
+    let temporary = tempfile::tempdir().unwrap();
+    for path in [
+        &work,
+        &pi_home,
+        &home.join(".pi-rs/extensions"),
+        &home.join("elsewhere/tachyon"),
+        &home.join(".ssh"),
+        &home.join(".config/tachyon/profiles"),
+        &home.join(".cargo/bin"),
+    ] {
+        fs::create_dir_all(path).unwrap();
+    }
+    for name in [
+        ".ssh/key",
+        ".netrc",
+        ".tachyon/token",
+        ".config/tachyon/profiles/default.json",
+        ".tachyon/own-worker/w/other",
+        ".tachyon/own-worker/w/pi/auth.json",
+        ".tachyon/own-worker/w/pi/chatgpt-refresh.lock",
+        ".pi-rs/auth.json",
+        "elsewhere/tachyon/credentials.json",
+    ] {
+        fs::write(home.join(name), "secret").unwrap();
+    }
+    // Where the sockets of Docker and ssh-agent are, next to other jobs.
+    let others = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = others.path().join("socket");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let places = sandbox::Places {
+        cargo_home: home.join(".cargo"),
+        pi_home: pi_home.clone(),
+        private: vec![home.join("elsewhere/tachyon")],
+        extra: vec![],
+        home: home.clone(),
+    };
+    let run = |line: String| {
+        let mut command = sandbox::command(
+            program,
+            &places,
+            &work,
+            &[&work],
+            temporary.path(),
+            ["/bin/sh", "-c", &line],
+        )
+        .unwrap();
+        command.env("HOME", &home);
+        async move { command.output().await.unwrap().status.success() }
+    };
+    for open in [
+        "echo x > file && cat file",
+        "echo x > \"$TMPDIR/file\"",
+        "echo x > \"$HOME/.cargo/registry/file\"",
+        "echo x > \"$HOME/.cache/uv/file\"",
+        "git init -q repository",
+        "mkdir -p \"$MISE_STATE_DIR/trusted-configs\" && ln -s . \"$MISE_STATE_DIR/link\"",
+        // Pi renews its sign-in.
+        "cd \"$PI_RS_HOME\" && cat auth.json && echo new > .tmp1 && mv .tmp1 auth.json",
+        "echo x >> \"$PI_RS_HOME/chatgpt-refresh.lock\"",
+        // The next job does not find this, see below.
+        "mkdir \"$PI_RS_HOME/extensions\" && echo x > \"$PI_RS_HOME/extensions/file\"",
+        "getent hosts localhost",
+    ] {
+        assert!(run(open.to_string()).await, "{open}");
+    }
+    assert_eq!(
+        fs::read_to_string(pi_home.join("auth.json")).unwrap(),
+        "new\n"
+    );
+    let outside = std::process::id();
+    for closed in [
+        "echo x > \"$HOME/file\"".to_string(),
+        "echo x > \"$HOME/.cargo/bin/file\"".into(),
+        "test -e \"$PI_RS_HOME/extensions\"".into(),
+        "echo x > \"$PI_RS_HOME/settings.json\"".into(),
+        "rm \"$PI_RS_HOME/models.json\"".into(),
+        "mv \"$PI_RS_HOME/settings.json\" \"$PI_RS_HOME/old\"".into(),
+        // The owner's own pi.
+        "cat \"$HOME/.pi-rs/auth.json\"".into(),
+        "cat \"$HOME/elsewhere/tachyon/credentials.json\"".into(),
+        "cat \"$HOME/.ssh/key\"".into(),
+        "grep . \"$HOME/.netrc\"".into(),
+        "cat \"$HOME/.tachyon/token\"".into(),
+        "cat \"$HOME/.config/tachyon/profiles/default.json\"".into(),
+        "cat \"$HOME/.tachyon/own-worker/w/other\"".into(),
+        format!("test -S {}", socket.display()),
+        "test -S /run/docker.sock || test -S /var/run/docker.sock".into(),
+        format!("kill -0 {outside}"),
+        "umount \"$HOME/.ssh\"".into(),
+    ] {
+        assert!(!run(closed.clone()).await, "{closed}");
+    }
+    run("echo x > \"$HOME/.pi-rs/extensions/file\"".into()).await;
+    let left = fs::read_dir(home.join(".pi-rs/extensions")).unwrap();
+    assert_eq!(left.count(), 0, "the owner's own pi loads this");
 }
 
 /// Calls the owner's model.
@@ -616,4 +765,78 @@ async fn a_new_worker_waits_for_the_old_one_to_stop() {
     assert!(stopped);
     assert_eq!(asked, 3);
     assert!(!wait_until(Duration::ZERO, || std::future::ready(false)).await);
+}
+
+fn asks_for(model: Value) -> Job {
+    let mut job = job();
+    job.metadata["own_model"] = model;
+    job
+}
+
+#[tokio::test]
+async fn a_job_runs_on_the_model_it_names() {
+    let host = Host::new(ANSWER).await;
+    let chosen = asks_for(json!({ "service": "chatgpt", "model": "gpt-6.2-sol" }));
+    host.work(&chosen).await.unwrap();
+    let pi = host.read("pi-args");
+    assert!(pi.contains("--provider\nopenai-chatgpt\n--model\ngpt-6.2-sol\n"));
+
+    let own = asks_for(json!({ "service": "machine", "model": "m-1" }));
+    assert_eq!(
+        models::for_job(&host.settings, &own).unwrap(),
+        host.settings.model
+    );
+}
+
+#[tokio::test]
+async fn a_model_it_does_not_know_is_not_replaced() {
+    let host = Host::new(ANSWER).await;
+    for unknown in [
+        json!({ "service": "other", "model": "m" }),
+        json!({ "service": "chatgpt", "model": "--mode" }),
+        json!({ "service": "chatgpt", "model": "a b" }),
+        json!({ "service": "chatgpt", "model": "" }),
+        // What the machine was set to before.
+        json!({ "service": "machine", "model": "m-0" }),
+        json!("gpt-6.2-sol"),
+    ] {
+        host.work(&asks_for(unknown)).await.unwrap_err();
+    }
+    assert!(!host.root.path().join("pi-args").exists(), "pi never ran");
+}
+
+#[tokio::test]
+async fn the_plan_it_is_signed_in_to_is_offered_first() {
+    let host = Host::new(ANSWER).await;
+    let names = |offered: Vec<models::Choice>| -> Vec<String> {
+        offered.into_iter().map(|choice| choice.model).collect()
+    };
+    fs::create_dir_all(&host.settings.places.home).unwrap();
+    // Without Codex it knows one model of the plan.
+    let offered = names(models::offered(&host.settings).await);
+    assert_eq!(offered, ["gpt-6.3-astra", "m-1"]);
+
+    script(
+        &host.settings.codex,
+        r#"[ "$1" = app-server ]
+read -r line; echo '{"id":1,"result":{}}'
+read -r line
+read -r line; case "$line" in *model/list*) ;; *) exit 1;; esac
+echo '{"id":2,"result":{"data":[
+  {"model":"old","hidden":true},
+  {"model":"gpt-6.2-sol"},
+  {"model":"gpt-6.3-astra","isDefault":true}]}}' | tr -d '\n'
+echo
+cat > /dev/null"#,
+    );
+    let offered = models::offered(&host.settings).await;
+    let told = json!(offered);
+    assert_eq!(
+        told[0],
+        json!({ "service": "chatgpt", "model": "gpt-6.3-astra" })
+    );
+    assert_eq!(names(offered), ["gpt-6.3-astra", "gpt-6.2-sol", "m-1"]);
+
+    fs::write(host.settings.places.pi_home.join("auth.json"), "{}").unwrap();
+    assert_eq!(names(models::offered(&host.settings).await), ["m-1"]);
 }

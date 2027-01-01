@@ -456,8 +456,10 @@ flags or environment variables:
 | `TACHYON_WORKER_ALLOWED_IMAGES` | `,`-separated images a job may request besides `CODEX_CONTAINER_IMAGE`. |
 | `TACHYON_WORKER_ALLOWED_NETWORKS` | `,`-separated networks an app-server job may request besides host loopback. |
 
-To run your own Coding Jobs on your Mac and get draft pull requests, use
-`tachyon worker own run --repo owner/name`.
+To run your own Coding Jobs on your Mac, or on a Linux machine or VM of your
+own, and get draft pull requests, use `tachyon worker own run --repo
+owner/name`. On Linux it needs [bubblewrap](https://github.com/containers/bubblewrap)
+(`bwrap`), and a service manager of yours keeps it running.
 
 See [docs/worker-runtime.md](docs/worker-runtime.md) for foreground and
 systemd operation, installed files, and the E2E checklist.

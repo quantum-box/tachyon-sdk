@@ -38,8 +38,21 @@ created for this worker, and nobody else in the company can send it one. It
 uses your own sign-in, so no service account or API key is made. The company
 must have the feature (`aip.own_worker`) switched on.
 
-It needs macOS, `gh auth login`, a git name and email, and
+It needs `gh auth login`, a git name and email, and
 [pi](https://github.com/quantum-box/pi-rs) signed in to a model.
+
+On Linux, such as a VM of your own, it also needs
+[bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`), and a service
+manager of yours keeps `own run` going: `own install` is for macOS. The worker
+has its own home of pi there, apart from the pi you use yourself. Sign in to it
+once, with the worker ID you give to `--worker-id`:
+
+```sh
+PI_RS_HOME=~/.tachyon/own-worker/<worker-id>/pi pi auth login openai-chatgpt
+```
+
+Besides the sign-in, only `settings.json` and `models.json` stay in that
+folder: the worker clears the rest before each job.
 
 ```sh
 # Run while the shell is open
@@ -68,6 +81,9 @@ For each job the worker:
    Your checkouts are not read or changed.
 2. Runs pi on that copy, in a macOS sandbox, with your toolchain. Pi uses the
    provider and model you set it to; `--provider` and `--model` choose others.
+   A job can name a model of the ChatGPT plan pi is signed in to, and then
+   runs on that one or fails: another model never takes its place. The worker
+   tells Tachyon Cloud the names of these models when it starts.
 3. Commits what changed, pushes `tachyon/<job id>`, and opens a draft pull
    request with your `gh` sign-in. It never pushes another branch or merges.
 
@@ -88,6 +104,9 @@ What a job can do on your Mac:
   refuses to publish a change, answer or error that contains that sign-in, but
   it cannot watch what a job sends. List only repositories you trust.
 - Your pi extensions and MCP servers are not loaded.
+- A job can change pi's `auth.json`. If you have a program print a key there
+  (`"key": "!command"`), restart the worker after you change that program: it
+  starts only those it knew when it began.
 
 Also:
 

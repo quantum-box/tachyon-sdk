@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+### Added
+
+- `tachyon worker own run` also works on Linux, such as a VM of your own. Jobs
+  run under bubblewrap (`bwrap`) there, with the same limits as on a Mac except
+  that local sockets outside `/tmp` and `/run` stay in reach. The worker has its
+  own home of pi there, `~/.tachyon/own-worker/<worker-id>/pi`.
+
+### Fixed
+
+- A job of `tachyon worker own` can renew pi's ChatGPT sign-in. The sandbox
+  refused the lock files pi takes for it, so turns failed once the access token
+  had expired.
+- A job of `tachyon worker own` can no longer read the sign-in of the CLI, nor
+  that of `gh` or `gcloud` where `XDG_CONFIG_HOME` or `GH_CONFIG_DIR` puts it.
+- `tachyon worker own` no longer starts a program that a job wrote into pi's
+  `auth.json` as the source of a key.
+- `mise run` works in a job of `tachyon worker own`. Mise could not record the
+  clone's settings, so a repository's own checks did not start.
+
+## tachyon-cli-v0.6.118
+
+### Added
+
+- `tachyon worker own` runs each job on the model that the job names, and tells
+  Tachyon Cloud which models the machine offers: those of the ChatGPT plan pi is
+  signed in to, and the one the worker is set to.
+
 ## tachyon-cli-v0.6.117
 
 ### Added
