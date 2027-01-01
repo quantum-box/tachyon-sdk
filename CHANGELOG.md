@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## tachyon-cli-v0.6.116
+
+### Fixed
+
+- `tachyon worker own install` over a running worker waits for the old one to
+  stop. It could fail with `Bootstrap failed: 5` and leave no worker running.
+
 ## tachyon-cli-v0.6.115
 
 ### Fixed
