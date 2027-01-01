@@ -65,6 +65,8 @@ const PRIVATE: &[&str] = &[
     ".codex",
     ".config/gcloud",
     ".config/gh",
+    // The CLI's own sign-in, here and below "Library".
+    ".config/tachyon",
     ".docker/config.json",
     ".git-credentials",
     ".gnupg",
@@ -76,6 +78,7 @@ const PRIVATE: &[&str] = &[
     ".bash_history",
     "Library/Application Support/Google/Chrome",
     "Library/Application Support/Firefox",
+    "Library/Application Support/tachyon",
     "Library/Cookies",
     "Library/Keychains",
     "Library/Mail",
@@ -298,15 +301,14 @@ fn ensure_file(path: &Path, content: &str) -> Result<()> {
 
 /// What pi writes to renew its sign-in, as in [`profile`].
 fn is_sign_in(name: &str) -> bool {
-    name.starts_with("auth.json")
+    let Some((stem, rest)) = name.split_once('.') else {
+        return false;
+    };
+    let kind = stem.strip_prefix("chatgpt-").unwrap_or_default();
+    let named = stem == "auth" || !kind.is_empty() && kind.chars().all(|c| c.is_ascii_lowercase());
+    named && (rest.starts_with("json") || rest.starts_with("lock"))
         || name.starts_with(".pi-rs-auth-")
         || name.starts_with(".tmp")
-        || name
-            .strip_prefix("chatgpt-")
-            .and_then(|rest| rest.split_once(".json"))
-            .is_some_and(|(kind, _)| {
-                !kind.is_empty() && kind.chars().all(|c| c.is_ascii_lowercase())
-            })
 }
 
 /// The rules for macOS. Later ones win over earlier ones.
@@ -341,7 +343,7 @@ fn profile(places: &Places, folders: &[&Path], temporary: &Path) -> Result<Strin
     writeln!(
         text,
         "(allow file-write* (require-all (subpath {pi_home}) \
-         (regex #\"/((auth|chatgpt-[a-z]+)\\.json[^/]*|\\.pi-rs-auth-[^/]*(/.*)?|\\.tmp[^/]*)$\")))"
+         (regex #\"/((auth|chatgpt-[a-z]+)\\.(json|lock)[^/]*|\\.pi-rs-auth-[^/]*(/.*)?|\\.tmp[^/]*)$\")))"
     )?;
     for name in PRIVATE {
         let path = quoted(&places.home.join(name))?;
@@ -412,6 +414,37 @@ mod tests {
             .unwrap();
         let reopened = text.rfind("workspaces/1/work").unwrap();
         assert!(closed < reopened);
+    }
+
+    #[test]
+    fn pi_can_renew_its_sign_in_and_nothing_else_there() {
+        for name in [
+            "auth.json",
+            "auth.json.lock",
+            "auth.lock",
+            "chatgpt-refresh.lock",
+            "chatgpt-sessions.json",
+            "chatgpt-sessions.lock",
+            ".pi-rs-auth-lock-x",
+            ".tmpAb12",
+        ] {
+            assert!(is_sign_in(name), "{name}");
+        }
+        for name in [
+            "settings.json",
+            "models.json",
+            "extensions",
+            "authx.json",
+            "chatgpt-.json",
+        ] {
+            assert!(!is_sign_in(name), "{name}");
+        }
+        let home = Path::new("/Users/me");
+        let text = profile(&places(home), &[], Path::new("/tmp/x")).unwrap();
+        assert!(
+            text.contains(r"(auth|chatgpt-[a-z]+)\.(json|lock)[^/]*"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -8,6 +8,13 @@
   run under bubblewrap (`bwrap`) there, with the same limits as on a Mac except
   that local sockets outside `/tmp` and `/run` stay in reach.
 
+### Fixed
+
+- A job of `tachyon worker own` can renew pi's ChatGPT sign-in. The sandbox
+  refused the lock files pi takes for it, so turns failed once the access token
+  had expired.
+- A job of `tachyon worker own` can no longer read the sign-in of the CLI.
+
 ## tachyon-cli-v0.6.118
 
 ### Added

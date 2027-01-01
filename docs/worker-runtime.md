@@ -38,8 +38,12 @@ created for this worker, and nobody else in the company can send it one. It
 uses your own sign-in, so no service account or API key is made. The company
 must have the feature (`aip.own_worker`) switched on.
 
-It needs macOS, `gh auth login`, a git name and email, and
+It needs `gh auth login`, a git name and email, and
 [pi](https://github.com/quantum-box/pi-rs) signed in to a model.
+
+On Linux, such as a VM of your own, it also needs
+[bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`), and a service
+manager of yours keeps `own run` going: `own install` is for macOS.
 
 ```sh
 # Run while the shell is open

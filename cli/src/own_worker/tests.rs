@@ -611,6 +611,7 @@ async fn the_sandbox_holds_on_linux() {
         &work,
         &pi_home.join("extensions"),
         &home.join(".ssh"),
+        &home.join(".config/tachyon/profiles"),
         &home.join(".cargo/bin"),
     ] {
         fs::create_dir_all(path).unwrap();
@@ -619,8 +620,10 @@ async fn the_sandbox_holds_on_linux() {
         ".ssh/key",
         ".netrc",
         ".tachyon/token",
+        ".config/tachyon/profiles/default.json",
         ".tachyon/own-worker/w/other",
         ".pi-rs/auth.json",
+        ".pi-rs/chatgpt-refresh.lock",
     ] {
         fs::write(home.join(name), "secret").unwrap();
     }
@@ -655,6 +658,7 @@ async fn the_sandbox_holds_on_linux() {
         "git init -q repository",
         // Pi renews its sign-in.
         "cat \"$HOME/.pi-rs/auth.json\" && cd \"$HOME/.pi-rs\" && echo new > .tmp1 && mv .tmp1 auth.json",
+        "echo x >> \"$HOME/.pi-rs/chatgpt-refresh.lock\"",
         "getent hosts localhost",
     ] {
         assert!(run(open.to_string()).await, "{open}");
@@ -675,6 +679,7 @@ async fn the_sandbox_holds_on_linux() {
         "cat \"$HOME/.ssh/key\"".into(),
         "grep . \"$HOME/.netrc\"".into(),
         "cat \"$HOME/.tachyon/token\"".into(),
+        "cat \"$HOME/.config/tachyon/profiles/default.json\"".into(),
         "cat \"$HOME/.tachyon/own-worker/w/other\"".into(),
         format!("test -S {}", socket.display()),
         "test -S /run/docker.sock || test -S /var/run/docker.sock".into(),
