@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## tachyon-cli-v0.6.117
+
+### Added
+
+- `tachyon worker own` can tell Tachyon Cloud how much is left of your ChatGPT
+  and Google AI subscriptions and when they reset, as `codex` and `agy` report
+  it. It does so only while your company has the feature switched on.
+
 ## tachyon-cli-v0.6.116
 
 ### Fixed
