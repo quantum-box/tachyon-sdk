@@ -299,13 +299,7 @@ impl Agent {
     pub(super) fn clean(self, settings: &Settings) -> Result<()> {
         let home = self.home(settings);
         let state = self.state(&home);
-        // A job may have put a link in the place of a folder.
-        for path in state.ancestors().take_while(|path| *path != home) {
-            if fs::symlink_metadata(path).is_ok_and(|found| !found.is_dir()) {
-                fs::remove_file(path)?;
-            }
-        }
-        fs::create_dir_all(&state)?;
+        make_state(&state, &home)?;
         let mut folder = state.as_path();
         clear(folder, |entry, is_dir| {
             let name = entry.file_name();
@@ -332,6 +326,24 @@ impl Agent {
         }
         Ok(())
     }
+}
+
+/// Makes the folders from an agent's home to its state. A job may have put a
+/// link in the place of one, which would lead the worker elsewhere, so the
+/// outer ones are looked at first and no link is followed.
+fn make_state(state: &Path, home: &Path) -> Result<()> {
+    let mut folders: Vec<&Path> = state
+        .ancestors()
+        .take_while(|path| path.starts_with(home))
+        .collect();
+    folders.reverse();
+    for folder in folders {
+        if fs::symlink_metadata(folder).is_ok_and(|found| !found.is_dir()) {
+            fs::remove_file(folder)?;
+        }
+        fs::create_dir_all(folder)?;
+    }
+    Ok(())
 }
 
 /// Removes what `keep` does not want to stay. A link is removed, not what it
@@ -425,7 +437,9 @@ pub(super) async fn sign_in(args: &SignInArgs) -> Result<()> {
     let home = root
         .join("agents")
         .join(format!("{}-sign-in", agent.word()));
-    remove_dir(&home);
+    if home.exists() {
+        remove_dir(&home);
+    }
     fs::create_dir_all(&home)?;
     let result = sign_in_at(agent, &home).await;
     if result.is_ok() {
@@ -480,15 +494,15 @@ async fn sign_in_at(agent: Agent, home: &Path) -> Result<()> {
 }
 
 /// Moves the sign-in to the home that jobs use, where conversations stay.
-fn take_sign_in(agent: Agent, from: &Path, home: &Path) -> Result<()> {
+pub(super) fn take_sign_in(agent: Agent, from: &Path, home: &Path) -> Result<()> {
     let (from, to) = (agent.state(from), agent.state(home));
-    fs::create_dir_all(&to)?;
+    make_state(&to, home)?;
     fs::set_permissions(home, private_folder())?;
     let account = (agent == Agent::Claude).then_some(&".claude.json");
     for name in agent.sign_in_files().iter().chain(account) {
         if from.join(name).is_file() {
             fs::rename(from.join(name), to.join(name))?;
-        } else if to.join(name).exists() {
+        } else if fs::symlink_metadata(to.join(name)).is_ok_and(|found| !found.is_dir()) {
             // Of the account from before.
             fs::remove_file(to.join(name))?;
         }

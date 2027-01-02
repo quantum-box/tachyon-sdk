@@ -1163,6 +1163,37 @@ async fn a_job_finds_nothing_an_earlier_one_left_in_the_agents_home() {
 }
 
 #[tokio::test]
+async fn a_link_a_job_left_does_not_lead_the_worker_out_of_the_agents_home() {
+    let agent = agents::Agent::Antigravity;
+    let token = "antigravity-cli/antigravity-oauth-token";
+    let host = Host::new(ANSWER).await;
+    let home = agent.home(&host.settings);
+    let (owner, new) = (host.root.path().join("owner"), host.root.path().join("new"));
+    fs::create_dir_all(&host.settings.places.home).unwrap();
+    for (folder, text) in [(owner.clone(), "owner's"), (new.join(".gemini"), "new")] {
+        fs::create_dir_all(folder.join("antigravity-cli")).unwrap();
+        fs::write(folder.join(token), text).unwrap();
+    }
+    for planted in [home.join(".gemini"), home.clone()] {
+        remove_dir(&home);
+        fs::create_dir_all(planted.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&owner, &planted).unwrap();
+        agent.clean(&host.settings).unwrap();
+        assert!(!agent.is_ready(&host.settings));
+
+        remove_dir(&home);
+        fs::create_dir_all(planted.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&owner, &planted).unwrap();
+        fs::write(new.join(".gemini").join(token), "new").unwrap();
+        agents::take_sign_in(agent, &new, &home).unwrap();
+        let taken = fs::read_to_string(home.join(".gemini").join(token)).unwrap();
+        assert_eq!(taken, "new");
+        assert!(!fs::symlink_metadata(&planted).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(owner.join(token)).unwrap(), "owner's");
+    }
+}
+
+#[tokio::test]
 async fn the_agents_it_is_signed_in_to_are_offered_after_pi() {
     let host = Host::new(ANSWER).await;
     for known in KNOWN {
