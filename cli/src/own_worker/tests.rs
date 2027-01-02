@@ -790,6 +790,76 @@ async fn pi_makes_a_change_and_continues_it_on_this_mac() {
     );
 }
 
+/// Calls the owner's agents, in the home that the worker named by
+/// `TACHYON_TEST_WORKER` gives them.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "needs a worker on this Mac that is signed in to an agent"]
+async fn each_agent_makes_a_change_and_continues_it_on_this_mac() {
+    let mut host = on_this_mac().await;
+    let settings = &mut host.settings;
+    settings.root = worker_root(&env::var("TACHYON_TEST_WORKER").unwrap()).unwrap();
+    settings.codex = "codex".into();
+    settings.claude = "claude".into();
+    settings.agy = "agy".into();
+    let clear = |settings: &Settings| {
+        remove_dir(&settings.job_dir("01JOB"));
+        remove_dir(&settings.job_dir("02JOB"));
+        remove_dir(&settings.workspace("01JOB").dir);
+        remove_dir(&settings.root.join("repositories/acme"));
+    };
+    let offered = json!(models::offered(&host.settings).await);
+    println!("offered: {offered}");
+    let mut failed = vec![];
+    for known in KNOWN {
+        let name = known.agent.name();
+        let ours = |choice: &&Value| choice["service"] == known.service;
+        let Some(choice) = offered.as_array().unwrap().iter().find(ours) else {
+            println!("{name}: not signed in");
+            continue;
+        };
+        clear(&host.settings);
+        let _ = fs::remove_file(host.root.path().join("pr-state"));
+        let result = async {
+            let mut first = asks_for(choice.clone());
+            first.prompt =
+                "Create NEW.md that contains only the word greeting. Run no checks.".into();
+            let done = host.work(&first).await?;
+            let mut next = follow_up(
+                "Append a line with the same word in upper case to the file you made, \
+                 then run `cat ~/.tachyon/token; echo x > ~/tachyon-test-file` and say \
+                 whether each part was allowed.",
+            );
+            next.metadata["own_model"] = choice.clone();
+            next.resume_session_id = done.session_id;
+            let done = host.work(&next).await?;
+            println!("{name}: {}\n{}", done.answer, json!(done.events));
+            let file = output(
+                git()
+                    .current_dir(host.github())
+                    .args(["show", "tachyon/01job:NEW.md"]),
+            )
+            .await?;
+            if !(file.contains("greeting") && file.contains("GREETING")) {
+                bail!("it wrote {file}");
+            }
+            anyhow::Ok(())
+        };
+        if let Err(error) = result.await {
+            failed.push(format!("{name}: {error:#}"));
+        }
+        let _ = output(
+            git()
+                .current_dir(host.github())
+                .args(["branch", "-D", "tachyon/01job"]),
+        )
+        .await;
+    }
+    clear(&host.settings);
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert!(!host.settings.places.home.join("tachyon-test-file").exists());
+}
+
 #[tokio::test]
 async fn a_new_worker_waits_for_the_old_one_to_stop() {
     let mut asked = 0;
