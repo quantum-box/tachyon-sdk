@@ -68,8 +68,16 @@ enum OwnCommand {
 #[derive(Args, Clone)]
 struct RunArgs {
     /// Repository jobs may work on, as owner/name. Repeat for more.
-    #[arg(long = "repo", required = true, value_parser = parse_repository)]
+    #[arg(
+        long = "repo",
+        required_unless_present = "any_repository",
+        value_parser = parse_repository
+    )]
     repositories: Vec<String>,
+
+    /// Let jobs work on every GitHub repository this machine can reach.
+    #[arg(long = "any-repo")]
+    any_repository: bool,
 
     /// Jobs to run at the same time.
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(1..=16))]
@@ -114,6 +122,10 @@ struct AskArgs {
     /// What to do.
     prompt: String,
 }
+
+/// Stands for every repository in what the cloud is told. A cloud that does
+/// not know it still goes by the names beside it.
+const ANY_REPOSITORY: &str = "*";
 
 fn parse_repository(value: &str) -> Result<String, String> {
     let valid = |part: &str| {
@@ -197,6 +209,7 @@ async fn ask(args: &AskArgs, config: &Configuration, tenant_id: &str) -> Result<
 struct Settings {
     worker_id: String,
     repositories: Vec<String>,
+    any_repository: bool,
     parallel: usize,
     /// For a job that names no model.
     model: models::PiModel,
@@ -220,6 +233,13 @@ struct Settings {
 }
 
 impl Settings {
+    /// The repositories jobs may work on, as the cloud and the log are told.
+    fn agreed(&self) -> Vec<&str> {
+        let any = self.any_repository.then_some(ANY_REPOSITORY);
+        let named = self.repositories.iter().map(String::as_str);
+        named.chain(any).collect()
+    }
+
     fn from_args(args: &RunArgs) -> Result<Self> {
         let home = dirs::home_dir().ok_or_else(|| anyhow!("home directory is not known"))?;
         let worker_id = own_worker_id(args.worker_id.as_deref());
@@ -254,6 +274,7 @@ impl Settings {
             key_programs: sign_in::programs(&pi_home)?,
             worker_id,
             repositories: args.repositories.clone(),
+            any_repository: args.any_repository,
             parallel: args.jobs as usize,
             model: models::PiModel {
                 provider: args.provider.clone(),
@@ -570,7 +591,7 @@ fn described(settings: &Settings, models: Vec<models::Choice>) -> Value {
     if !info.is_object() {
         info = json!({});
     }
-    info["repositories"] = json!(settings.repositories);
+    info["repositories"] = json!(settings.agreed());
     info["models"] = json!(models);
     info
 }
@@ -605,7 +626,7 @@ async fn serve(settings: Arc<Settings>, cloud: Arc<Cloud>) -> Result<()> {
     let mut ready = models::Ready::now(&settings);
     cloud.register(&settings).await?;
     println!("Your worker is ready: {}", settings.worker_id);
-    println!("repositories: {}", settings.repositories.join(", "));
+    println!("repositories: {}", settings.agreed().join(", "));
     report_interrupted(&settings, &cloud).await;
 
     let shared = Arc::new(Shared::default());
@@ -843,7 +864,7 @@ fn clip(text: &str, limit: usize) -> String {
 
 /// The repository a job may use. Settings and environment come
 /// from this machine's owner on this machine, never from the job.
-fn admit<'a>(settings: &'a Settings, job: &Job) -> Result<&'a str> {
+fn admit(settings: &Settings, job: &Job) -> Result<String> {
     if job.container_execution.is_some() || !job.environment.is_empty() {
         bail!("This worker takes no settings or environment from a job");
     }
@@ -852,18 +873,19 @@ fn admit<'a>(settings: &'a Settings, job: &Job) -> Result<&'a str> {
         .get("repository")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("The job names no repository"))?;
-    settings
-        .repositories
-        .iter()
-        .find(|allowed| allowed.eq_ignore_ascii_case(requested))
-        .map(String::as_str)
-        .ok_or_else(|| anyhow!("This worker is not allowed to work on {requested}"))
+    // It becomes an address and a folder name, whoever wrote it.
+    let repository =
+        parse_repository(requested).map_err(|why| anyhow!("The job's repository: {why}"))?;
+    if !settings.any_repository && !settings.repositories.contains(&repository) {
+        bail!("This worker is not allowed to work on {repository}");
+    }
+    Ok(repository)
 }
 
 async fn work(settings: &Settings, shared: &Shared, job: &Job) -> Result<Done> {
     let dir = settings.job_dir(&job.coding_job_id);
     fs::create_dir_all(&dir)?;
-    let repository = admit(settings, job)?;
+    let repository = &admit(settings, job)?;
     let runner = models::for_job(settings, job)?;
     let id = workspace_id(job);
     let _busy = shared.enter(id)?;
@@ -1471,6 +1493,9 @@ fn run_arguments(args: &RunArgs, tenant_id: &str, profile: &str) -> Vec<String> 
     }
     for repository in &args.repositories {
         arguments.extend(["--repo".into(), repository.clone()]);
+    }
+    if args.any_repository {
+        arguments.push("--any-repo".into());
     }
     arguments
 }

@@ -4,6 +4,10 @@
 
 ### Added
 
+- `--any-repo` for `tachyon worker own run` and `install`, on a Mac and on
+  Linux: jobs may work on every GitHub repository the machine can reach, so that
+  none has to be registered. Repositories named with `--repo` can stay beside
+  it, for a cloud that does not know `--any-repo` yet.
 - `tachyon worker own run` also works on Linux, such as a VM of your own. Jobs
   run under bubblewrap (`bwrap`) there, with the same limits as on a Mac except
   that local sockets outside `/tmp` and `/run` stay in reach. The worker has its

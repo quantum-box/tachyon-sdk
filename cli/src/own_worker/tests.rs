@@ -88,6 +88,7 @@ echo https://github.com/acme/app/pull/7"#,
         let settings = Settings {
             worker_id: "own-mac".into(),
             repositories: vec!["acme/app".into()],
+            any_repository: false,
             parallel: 2,
             model: models::PiModel {
                 provider: None,
@@ -478,6 +479,44 @@ async fn only_listed_repositories_and_plain_jobs_are_taken() {
     }));
 }
 
+#[tokio::test]
+async fn any_repository_is_taken_only_when_the_owner_said_so() {
+    let mut host = Host::new(ANSWER).await;
+    let asks = |name: &str| {
+        let mut job = job();
+        job.metadata = json!({ "repository": name });
+        job
+    };
+    assert_eq!(
+        described(&host.settings, vec![])["repositories"],
+        json!(["acme/app"])
+    );
+    host.settings.any_repository = true;
+    assert_eq!(
+        admit(&host.settings, &asks("Acme/Other")).unwrap(),
+        "acme/other"
+    );
+    for bad in ["*", "../x", "a/../b", "--upload-pack=x/y", "a/b/c"] {
+        assert!(admit(&host.settings, &asks(bad)).is_err(), "{bad}");
+    }
+    assert_eq!(
+        described(&host.settings, vec![])["repositories"],
+        json!(["acme/app", "*"])
+    );
+}
+
+#[test]
+fn a_worker_is_told_what_it_may_work_on() {
+    use clap::Parser;
+    let parses = |with: &[&str]| {
+        let line = ["tachyon", "worker", "own", "run"].iter().chain(with);
+        crate::Cli::try_parse_from(line).is_ok()
+    };
+    assert!(!parses(&[]));
+    assert!(parses(&["--any-repo"]));
+    assert!(parses(&["--repo", "acme/app", "--any-repo"]));
+}
+
 #[test]
 fn repository_names_cannot_be_options_or_paths() {
     assert_eq!(
@@ -515,6 +554,7 @@ fn events_stay_within_what_the_api_takes() {
 fn the_launch_agent_repeats_the_command_and_escapes_it() {
     let args = RunArgs {
         repositories: vec!["acme/app".into(), "acme/web".into()],
+        any_repository: true,
         jobs: 3,
         provider: Some("p".into()),
         model: Some("a&b".into()),
@@ -531,6 +571,7 @@ fn the_launch_agent_repeats_the_command_and_escapes_it() {
         Path::new("/tmp/log"),
     );
     assert!(plist.contains("<string>a&amp;b</string>"));
+    assert!(plist.contains("<string>--any-repo</string>"));
 
     use clap::Parser;
     let line = std::iter::once("tachyon".to_string()).chain(arguments);
