@@ -19,6 +19,7 @@ fn machine(codex: Option<&str>, agy: Option<&str>) -> (tempfile::TempDir, Arc<Se
         key_programs: vec![],
         worker_id: "own-mac".into(),
         repositories: vec![],
+        any_repository: false,
         parallel: 1,
         model: models::PiModel::default(),
         timeout: Duration::from_secs(60),

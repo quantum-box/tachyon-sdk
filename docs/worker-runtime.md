@@ -83,6 +83,9 @@ tachyon worker own run --repo acme/app --repo acme/web --jobs 3
 tachyon worker own install --repo acme/app --jobs 3
 tachyon worker own uninstall
 
+# Take jobs for every GitHub repository this machine can reach
+tachyon worker own install --any-repo
+
 # Give this machine a job
 tachyon worker own ask --repo acme/app "Fix the typo on the sign-in page"
 ```
