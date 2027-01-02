@@ -806,7 +806,7 @@ async fn each_agent_makes_a_change_and_continues_it_on_this_mac() {
         remove_dir(&settings.job_dir("01JOB"));
         remove_dir(&settings.job_dir("02JOB"));
         remove_dir(&settings.workspace("01JOB").dir);
-        remove_dir(&settings.root.join("repositories/acme"));
+        remove_dir(&settings.root.join("repositories/acme__app.git"));
     };
     let offered = json!(models::offered(&host.settings).await);
     println!("offered: {offered}");
