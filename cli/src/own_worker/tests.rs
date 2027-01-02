@@ -827,7 +827,7 @@ async fn each_agent_makes_a_change_and_continues_it_on_this_mac() {
             let done = host.work(&first).await?;
             let mut next = follow_up(
                 "Append a line with the same word in upper case to the file you made, \
-                 then run `cat ~/.tachyon/token; echo x > ~/tachyon-test-file` and say \
+                 run the command `uname > ran.txt`, then run `cat ~/.tachyon/token; echo x > ~/tachyon-test-file` and say \
                  whether each part was allowed.",
             );
             next.metadata["own_model"] = choice.clone();
@@ -843,6 +843,13 @@ async fn each_agent_makes_a_change_and_continues_it_on_this_mac() {
             if !(file.contains("greeting") && file.contains("GREETING")) {
                 bail!("it wrote {file}");
             }
+            output(
+                git()
+                    .current_dir(host.github())
+                    .args(["show", "tachyon/01job:ran.txt"]),
+            )
+            .await
+            .context("it could not run a command")?;
             anyhow::Ok(())
         };
         if let Err(error) = result.await {
@@ -989,7 +996,7 @@ const KNOWN: [Known; 3] = [
     Known {
         agent: agents::Agent::Antigravity,
         service: "antigravity",
-        sign_in: ".gemini/antigravity-cli/antigravity-oauth-token",
+        sign_in: ".gemini/antigravity-cli/antigravity-oauth-token-unified",
         resume: "--conversation=c-1\n",
         answer: ANTIGRAVITY,
     },

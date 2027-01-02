@@ -78,16 +78,27 @@ impl Agent {
         }
     }
 
-    /// Which of these it writes can depend on the version.
-    fn sign_in_files(self) -> &'static [&'static str] {
+    fn is_sign_in(self, name: &std::ffi::OsStr) -> bool {
         match self {
-            Self::Codex => &["auth.json"],
-            Self::Claude => &[".credentials.json"],
-            Self::Antigravity => &[
-                "antigravity-oauth-token",
-                "antigravity-oauth-token-unified-session",
-            ],
+            Self::Codex => name == "auth.json",
+            Self::Claude => name == ".credentials.json",
+            // The rest of the name depends on the version and the account.
+            Self::Antigravity => name
+                .to_string_lossy()
+                .starts_with("antigravity-oauth-token"),
         }
+    }
+
+    /// The files of its sign-in that are at `home`.
+    fn sign_in_files(self, home: &Path) -> Vec<PathBuf> {
+        let Ok(entries) = fs::read_dir(self.state(home)) else {
+            return vec![];
+        };
+        entries
+            .flatten()
+            .filter(|entry| self.is_sign_in(&entry.file_name()) && entry.path().is_file())
+            .map(|entry| entry.path())
+            .collect()
     }
 
     /// Its conversations: folders of files that go when they are old.
@@ -100,10 +111,7 @@ impl Agent {
     }
 
     fn is_signed_in(self, home: &Path) -> bool {
-        let state = self.state(home);
-        self.sign_in_files()
-            .iter()
-            .any(|name| state.join(name).is_file())
+        !self.sign_in_files(home).is_empty()
     }
 
     pub(super) fn is_ready(self, settings: &Settings) -> bool {
@@ -134,7 +142,9 @@ impl Agent {
                 .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
                 // The turn ends with the process, and they with it.
                 .env("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1")
-                .env("DISABLE_AUTOUPDATER", "1"),
+                .env("DISABLE_AUTOUPDATER", "1")
+                // It makes a folder for its commands in /tmp itself otherwise.
+                .env("CLAUDE_CODE_TMPDIR", temporary),
             // It knows no other way to be given one. See `link_home`.
             Self::Antigravity => command.env("HOME", home),
         };
@@ -289,17 +299,12 @@ impl Agent {
 
     /// The tokens it signs in with.
     pub(super) fn secrets(self, settings: &Settings) -> Result<Vec<String>> {
-        let state = self.state(&self.home(settings));
         let mut secrets = Vec::new();
-        for name in self.sign_in_files() {
-            let path = state.join(name);
-            if path.is_file() {
-                secrets.extend(
-                    sign_in::tokens(&path).with_context(|| {
-                        format!("failed to read the sign-in of {}", self.name())
-                    })?,
-                );
-            }
+        for path in self.sign_in_files(&self.home(settings)) {
+            secrets.extend(
+                sign_in::tokens(&path)
+                    .with_context(|| format!("failed to read the sign-in of {}", self.name()))?,
+            );
         }
         Ok(secrets)
     }
@@ -324,7 +329,7 @@ impl Agent {
                 keep_account(&entry.path())?;
                 return Ok(true);
             }
-            Ok(is_file && named(self.sign_in_files()))
+            Ok(is_file && self.is_sign_in(&name))
         })?;
         while folder != home {
             let kept = folder.file_name().expect("it is below the home");
@@ -496,27 +501,34 @@ async fn sign_in_at(agent: Agent, home: &Path) -> Result<()> {
         bail!("{} did not sign in", agent.name());
     }
     if !agent.is_signed_in(home) {
+        let names: Vec<String> = fs::read_dir(agent.state(home))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
         bail!(
-            "{} signed in, but kept it where jobs cannot use it",
-            agent.name()
+            "{} signed in, but kept it where jobs cannot use it. It made: {}",
+            agent.name(),
+            names.join(", ")
         );
     }
     Ok(())
 }
 
 /// Moves the sign-in to the home that jobs use, where conversations stay.
-pub(super) fn take_sign_in(agent: Agent, from: &Path, home: &Path) -> Result<()> {
-    let (from, to) = (agent.state(from), agent.state(home));
+pub(super) fn take_sign_in(agent: Agent, from_home: &Path, home: &Path) -> Result<()> {
+    let (from, to) = (agent.state(from_home), agent.state(home));
     make_state(&to, home)?;
     fs::set_permissions(home, private_folder())?;
-    let account = (agent == Agent::Claude).then_some(&".claude.json");
-    for name in agent.sign_in_files().iter().chain(account) {
-        if from.join(name).is_file() {
-            fs::rename(from.join(name), to.join(name))?;
-        } else if fs::symlink_metadata(to.join(name)).is_ok_and(|found| !found.is_dir()) {
-            // Of the account from before.
-            fs::remove_file(to.join(name))?;
-        }
+    let account = |home: &Path| (agent == Agent::Claude).then(|| home.join(".claude.json"));
+    // Those of the account from before.
+    clear(&to, |entry, is_dir| {
+        Ok(is_dir || !(agent.is_sign_in(&entry.file_name()) || Some(entry.path()) == account(&to)))
+    })?;
+    let account = account(&from).filter(|path| path.is_file());
+    for path in agent.sign_in_files(from_home).into_iter().chain(account) {
+        fs::rename(&path, to.join(path.file_name().expect("it is a file")))?;
     }
     Ok(())
 }
