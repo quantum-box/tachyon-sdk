@@ -101,6 +101,7 @@ echo https://github.com/acme/app/pull/7"#,
                 home: at("home"),
                 cargo_home: at("home/.cargo"),
                 pi_home: at("pi-home"),
+                uses_pi: true,
                 private: vec![],
                 extra: vec![],
             },
@@ -110,6 +111,7 @@ echo https://github.com/acme/app/pull/7"#,
             pi: program,
             gh,
             codex: at("codex"),
+            claude: at("claude"),
             agy: at("agy"),
         };
         fs::create_dir_all(settings.root.join("repositories")).unwrap();
@@ -543,6 +545,7 @@ async fn on_this_mac() -> Host {
     host.settings.places = sandbox::Places {
         cargo_home: home.join(".cargo"),
         pi_home: home.join(".pi-rs"),
+        uses_pi: true,
         private: vec![],
         extra: vec![],
         home,
@@ -666,6 +669,7 @@ async fn the_sandbox_holds_on_linux() {
     let places = sandbox::Places {
         cargo_home: home.join(".cargo"),
         pi_home: pi_home.clone(),
+        uses_pi: true,
         private: vec![home.join("elsewhere/tachyon")],
         extra: vec![],
         home: home.clone(),
@@ -736,6 +740,31 @@ async fn the_sandbox_holds_on_linux() {
     run("echo x > \"$HOME/.pi-rs/extensions/file\"".into()).await;
     let left = fs::read_dir(home.join(".pi-rs/extensions")).unwrap();
     assert_eq!(left.count(), 0, "the owner's own pi loads this");
+
+    // Another agent has a home instead of pi's.
+    let agent = worker.join("agents/codex");
+    fs::create_dir_all(&agent).unwrap();
+    let without_pi = sandbox::Places {
+        uses_pi: false,
+        ..places.clone()
+    };
+    for (line, works) in [
+        ("echo x > ../../../agents/codex/auth.json", true),
+        ("cat ../../../pi/auth.json", false),
+        ("cat ../../../other", false),
+    ] {
+        let mut command = sandbox::command(
+            program,
+            &without_pi,
+            &work,
+            &[&work, &agent],
+            temporary.path(),
+            ["/bin/sh", "-c", line],
+        )
+        .unwrap();
+        let ended = command.output().await.unwrap();
+        assert_eq!(ended.status.success(), works, "{line}");
+    }
 }
 
 /// Calls the owner's model.
@@ -791,7 +820,7 @@ async fn a_job_runs_on_the_model_it_names() {
     let own = asks_for(json!({ "service": "machine", "model": "m-1" }));
     assert_eq!(
         models::for_job(&host.settings, &own).unwrap(),
-        host.settings.model
+        models::Runner::Pi(host.settings.model.clone())
     );
 }
 
@@ -846,4 +875,254 @@ cat > /dev/null"#,
 
     fs::write(host.settings.places.pi_home.join("auth.json"), "{}").unwrap();
     assert_eq!(names(models::offered(&host.settings).await), ["m-1"]);
+}
+
+const CODEX: &str = r#"case "$*" in *resume*) ;; *) echo '{"type":"thread.started","thread_id":"c-1"}';; esac
+echo '{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"ls","aggregated_output":"a","exit_code":1}}'
+echo '{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"Done by it"}}'
+echo '{"type":"turn.completed"}'"#;
+const CLAUDE: &str = r#"echo '{"type":"system","subtype":"init","session_id":"c-1"}'
+echo '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"t","name":"Bash"}]}}'
+echo '{"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":"t","content":"a","is_error":true}]}}'
+echo '{"type":"assistant","parent_tool_use_id":"t","message":{"content":[{"type":"text","text":"of a subagent"}]}}'
+echo '{"type":"result","subtype":"success","is_error":false,"result":"Done by it","session_id":"c-1"}'"#;
+const ANTIGRAVITY: &str = r#"echo '{"event":"init","conversation_id":"c-1"}'
+echo '{"event":"step_update","step_update":{"conversation_id":"c-1","step_index":1,"step_type":"tool","state":"DONE","tool_name":"run_command","tool_info":{"error":{"message":"a"}}}}'
+echo '{"event":"step_update","step_update":{"conversation_id":"c-2","step_index":1,"step_type":"agent_response","state":"DONE","text_delta":"of a subagent"}}'
+echo '{"event":"step_update","step_update":{"conversation_id":"c-1","step_index":2,"step_type":"agent_response","state":"ACTIVE","text_delta":"Done "}}'
+echo '{"event":"step_update","step_update":{"conversation_id":"c-1","step_index":2,"step_type":"agent_response","state":"DONE","text_delta":"by it"}}'
+echo '{"event":"result","result":{"status":"SUCCESS","response":"Done by it"}}'"#;
+
+struct Known {
+    agent: agents::Agent,
+    service: &'static str,
+    sign_in: &'static str,
+    resume: &'static str,
+    answer: &'static str,
+}
+
+const KNOWN: [Known; 3] = [
+    Known {
+        agent: agents::Agent::Codex,
+        service: "codex",
+        sign_in: "auth.json",
+        resume: "exec\nresume\n",
+        answer: CODEX,
+    },
+    Known {
+        agent: agents::Agent::Claude,
+        service: "claude_code",
+        sign_in: ".credentials.json",
+        resume: "--resume=c-1\n",
+        answer: CLAUDE,
+    },
+    Known {
+        agent: agents::Agent::Antigravity,
+        service: "antigravity",
+        sign_in: ".gemini/antigravity-cli/antigravity-oauth-token",
+        resume: "--conversation=c-1\n",
+        answer: ANTIGRAVITY,
+    },
+];
+
+impl Known {
+    fn sign_in(&self, host: &Host) -> PathBuf {
+        let path = self.agent.home(&host.settings).join(self.sign_in);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let saved = json!({ "tokens": { "refresh_token": TOKEN } });
+        fs::write(&path, saved.to_string()).unwrap();
+        path
+    }
+
+    /// `body` is what it does, run in the job's folder.
+    fn install(&self, host: &Host, body: &str) {
+        fs::create_dir_all(&host.settings.places.home).unwrap();
+        script(
+            self.agent.program(&host.settings),
+            &format!(
+                "printf '%s\\n' \"$@\" > {}/agent-args\n{body}",
+                host.root.path().display()
+            ),
+        );
+    }
+
+    fn job(&self, mut job: Job) -> Job {
+        job.metadata["own_model"] = json!({ "service": self.service, "model": "m-2" });
+        job
+    }
+
+    fn follow_up(&self) -> Job {
+        let mut job = self.job(follow_up("more"));
+        job.resume_session_id = Some("c-1".into());
+        job
+    }
+}
+
+#[tokio::test]
+async fn another_agent_does_a_job_and_continues_it() {
+    for known in KNOWN {
+        let host = Host::new("exit 1").await;
+        known.sign_in(&host);
+        known.install(&host, &format!("echo x >> NEW.md\n{}", known.answer));
+        let done = host.work(&known.job(job())).await.unwrap();
+
+        let name = known.agent.name();
+        assert_eq!(done.session_id.as_deref(), Some("c-1"), "{name}");
+        assert!(last_text(&done).starts_with("Done by it\n\nPR: "), "{name}");
+        let tool = done.events[0].pointer("/payload/params/item").unwrap();
+        assert_eq!(
+            (&tool["type"], &tool["status"]),
+            (&json!("toolCall"), &json!("error"))
+        );
+        assert!(!json!(done.events).to_string().contains("subagent"));
+        let asked = host.read("agent-args");
+        assert!(asked.contains("m-2\n") && asked.ends_with("Add a greeting\nin NEW.md\n"));
+        assert!(!asked.contains(known.resume));
+        let body = host.settings.job_dir("01JOB").join("pull-request.md");
+        assert!(fs::read_to_string(body)
+            .unwrap()
+            .contains(&format!("Written by {name}")));
+
+        host.work(&known.follow_up()).await.unwrap();
+        let asked = host.read("agent-args");
+        assert!(
+            asked.contains(known.resume) && asked.ends_with("more\n"),
+            "{asked}"
+        );
+        let commits = run_git(&host.github(), &["rev-list", "--count", "tachyon/01job"]).await;
+        assert_eq!(commits, "3\n");
+
+        // Its conversation means nothing to pi.
+        let mut with_pi = follow_up("more");
+        with_pi.resume_session_id = Some("c-1".into());
+        let error = host.work(&with_pi).await.unwrap_err().to_string();
+        assert!(error.contains(&format!("started with {name}")), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn another_agent_that_fails_publishes_nothing_and_can_be_continued() {
+    let failures = [
+        r#"echo '{"type":"thread.started","thread_id":"c-1"}'; echo '{"type":"turn.failed","error":{"message":"out of credit"}}'"#,
+        r#"echo '{"type":"system","subtype":"init","session_id":"c-1"}'; echo '{"type":"result","subtype":"success","is_error":true,"result":"out of credit"}'"#,
+        r#"echo '{"event":"init","conversation_id":"c-1"}'; echo '{"event":"result","result":{"status":"ERROR","error":"out of credit"}}'"#,
+    ];
+    for (known, failure) in KNOWN.iter().zip(failures) {
+        let host = Host::new("exit 1").await;
+        known.sign_in(&host);
+        known.install(&host, &format!("echo x > NEW.md\n{failure}"));
+        let error = host.work(&known.job(job())).await.unwrap_err().to_string();
+        assert_eq!(
+            error,
+            format!("{} failed: out of credit", known.agent.name())
+        );
+        assert_eq!(host.branches().await, "trunk\n");
+
+        known.install(&host, known.answer);
+        host.work(&known.follow_up()).await.unwrap();
+        assert!(host.read("agent-args").contains(known.resume));
+        assert_eq!(host.branches().await, "tachyon/01job\ntrunk\n");
+    }
+}
+
+#[tokio::test]
+async fn another_agents_sign_in_never_leaves_the_machine() {
+    for known in KNOWN {
+        let host = Host::new("exit 1").await;
+        known.sign_in(&host);
+        known.install(
+            &host,
+            &format!("echo 'x{TOKEN}' > notes.txt\n{}", known.answer),
+        );
+        let error = host.work(&known.job(job())).await.unwrap_err().to_string();
+        assert!(
+            error.contains("notes.txt") && !error.contains(TOKEN),
+            "{error}"
+        );
+        assert_eq!(host.branches().await, "trunk\n");
+    }
+}
+
+#[tokio::test]
+async fn an_agent_is_used_only_where_the_owner_signed_in_to_it_for_jobs() {
+    for known in KNOWN {
+        let host = Host::new(ANSWER).await;
+        known.install(&host, known.answer);
+        let error = host.work(&known.job(job())).await.unwrap_err().to_string();
+        assert!(error.contains("not signed in for jobs"), "{error}");
+        assert!(!host.root.path().join("agent-args").exists());
+        assert!(!host.root.path().join("pi-args").exists(), "pi never ran");
+    }
+}
+
+#[tokio::test]
+async fn a_job_finds_nothing_an_earlier_one_left_in_the_agents_home() {
+    for known in KNOWN {
+        let host = Host::new("exit 1").await;
+        let sign_in = known.sign_in(&host);
+        let state = sign_in.parent().unwrap();
+        known.install(&host, known.answer);
+        fs::write(host.settings.places.home.join("toolchain"), "theirs").unwrap();
+        for folder in ["hooks", "sessions", "projects", "conversations"] {
+            fs::create_dir_all(state.join(folder)).unwrap();
+            fs::write(state.join(folder).join("x"), "kept?").unwrap();
+        }
+        for file in ["config.toml", "settings.json", "AGENTS.md"] {
+            fs::write(state.join(file), "planted").unwrap();
+        }
+        let outside = host.settings.places.home.join("toolchain");
+        std::os::unix::fs::symlink(&outside, state.join("link")).unwrap();
+        host.work(&known.job(job())).await.unwrap();
+
+        let mut left: Vec<String> = fs::read_dir(state)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        let conversations = match known.agent {
+            agents::Agent::Codex => "sessions",
+            agents::Agent::Claude => "projects",
+            agents::Agent::Antigravity => "conversations",
+        };
+        let name = sign_in.file_name().unwrap().to_str().unwrap();
+        assert_eq!(left, [name, conversations]);
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "theirs");
+        let shown = known.agent.home(&host.settings).join("toolchain");
+        assert_eq!(shown.exists(), known.agent == agents::Agent::Antigravity);
+    }
+}
+
+#[tokio::test]
+async fn the_agents_it_is_signed_in_to_are_offered_after_pi() {
+    let host = Host::new(ANSWER).await;
+    for known in KNOWN {
+        known.sign_in(&host);
+        // The list has a tab between the two.
+        known.install(
+            &host,
+            "[ \"$1\" = models ] && printf 'gemini-x\\tGemini X\\n'",
+        );
+    }
+    let told: Vec<String> = models::offered(&host.settings)
+        .await
+        .iter()
+        .map(|choice| {
+            let choice = json!(choice);
+            format!("{}/{}", choice["service"], choice["model"]).replace('"', "")
+        })
+        .collect();
+    assert_eq!(
+        told,
+        [
+            "chatgpt/gpt-6.3-astra",
+            "machine/m-1",
+            "codex/gpt-6.3-astra",
+            "claude_code/default",
+            "claude_code/opus",
+            "claude_code/sonnet",
+            "claude_code/haiku",
+            "antigravity/default",
+            "antigravity/gemini-x",
+        ]
+    );
 }

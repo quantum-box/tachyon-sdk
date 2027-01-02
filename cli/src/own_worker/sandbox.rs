@@ -68,6 +68,7 @@ const PRIVATE: &[&str] = &[
     // The CLI's own sign-in, here and below "Library".
     ".config/tachyon",
     ".docker/config.json",
+    ".gemini",
     ".git-credentials",
     ".gnupg",
     ".kube",
@@ -106,6 +107,8 @@ pub(super) struct Places {
     /// Pi's home. The job may renew the sign-in there and nothing else. On
     /// Linux the worker has one of its own, see [`mounts`].
     pub pi_home: PathBuf,
+    /// Whether the job runs pi. Another agent has no use for its home.
+    pub uses_pi: bool,
     /// Credentials that the environment puts elsewhere than [`PRIVATE`].
     pub private: Vec<PathBuf>,
     /// Further folders the owner opened with `--allow-write`.
@@ -195,7 +198,9 @@ pub(super) fn command<S: AsRef<OsStr>>(
         command
             .args(mounts(places, folders, temporary, has_own_proc(program)?)?)
             .arg("--");
-        command.env("PI_RS_HOME", &places.pi_home);
+        if places.uses_pi {
+            command.env("PI_RS_HOME", &places.pi_home);
+        }
     } else {
         command.arg("-p").arg(profile(places, folders, temporary)?);
     }
@@ -307,6 +312,10 @@ fn mounts(
         mount("--bind", &[&path, &path]);
     }
 
+    if !places.uses_pi {
+        // It is below `.tachyon`, which is closed.
+        return Ok(all);
+    }
     // Pi replaces its sign-in with a new file next to it, so the folder must
     // be open, and a mount cannot tell the names in it apart. That is why
     // the worker has a home of pi of its own: no pi outside the sandbox
@@ -372,6 +381,18 @@ fn is_sign_in(name: &str) -> bool {
         || name.starts_with(".tmp")
 }
 
+/// The rules for macOS that close only the keychain. See
+/// [`super::agents::sign_in`].
+pub(super) fn without_keychain() -> Result<String> {
+    let home = dirs::home_dir().context("home directory is not known")?;
+    Ok(format!(
+        "(version 1)\n(allow default)\n\
+         (deny file-read* file-write* (subpath {}))\n\
+         (deny process-exec (literal \"/usr/bin/security\"))\n",
+        quoted(&home.join("Library/Keychains"))?
+    ))
+}
+
 /// The rules for macOS. Later ones win over earlier ones.
 fn profile(places: &Places, folders: &[&Path], temporary: &Path) -> Result<String> {
     let mut text = String::from(
@@ -401,11 +422,15 @@ fn profile(places: &Places, folders: &[&Path], temporary: &Path) -> Result<Strin
     }
     // Pi renews its sign-in through a lock and a new file next to it.
     let pi_home = quoted(&places.pi_home)?;
-    writeln!(
-        text,
-        "(allow file-write* (require-all (subpath {pi_home}) \
-         (regex #\"/((auth|chatgpt-[a-z]+)\\.(json|lock)[^/]*|\\.pi-rs-auth-[^/]*(/.*)?|\\.tmp[^/]*)$\")))"
-    )?;
+    if places.uses_pi {
+        writeln!(
+            text,
+            "(allow file-write* (require-all (subpath {pi_home}) \
+             (regex #\"/((auth|chatgpt-[a-z]+)\\.(json|lock)[^/]*|\\.pi-rs-auth-[^/]*(/.*)?|\\.tmp[^/]*)$\")))"
+        )?;
+    } else {
+        writeln!(text, "(deny file-read* file-write* (subpath {pi_home}))")?;
+    }
     for path in PRIVATE
         .iter()
         .map(|name| places.home.join(name))
@@ -454,6 +479,7 @@ mod tests {
             home: home.into(),
             cargo_home: home.join(".cargo"),
             pi_home: home.join(".pi-rs"),
+            uses_pi: true,
             private: vec![],
             extra: vec![home.join("models")],
         }
