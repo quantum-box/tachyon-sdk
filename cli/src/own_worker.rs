@@ -587,7 +587,7 @@ fn is_final(status: reqwest::StatusCode) -> bool {
 
 async fn serve(settings: Arc<Settings>, cloud: Arc<Cloud>) -> Result<()> {
     check_host(&settings).await?;
-    let mut ready = ready_agents(&settings);
+    let mut ready = models::Ready::now(&settings);
     cloud.register(&settings).await?;
     println!("Your worker is ready: {}", settings.worker_id);
     println!("repositories: {}", settings.repositories.join(", "));
@@ -613,8 +613,8 @@ async fn serve(settings: Arc<Settings>, cloud: Arc<Cloud>) -> Result<()> {
                     Ok(wanted) => subscriptions.follow(wanted, &settings),
                     Err(error) => eprintln!("Heartbeat failed: {error:#}"),
                 }
-                // The owner signed in to one, or removed it.
-                let now = ready_agents(&settings);
+                // The owner signed in to one, removed it, or set pi to another model.
+                let now = models::Ready::now(&settings);
                 if now != ready {
                     match cloud.register(&settings).await {
                         Ok(()) => ready = now,
@@ -653,13 +653,6 @@ async fn serve(settings: Arc<Settings>, cloud: Arc<Cloud>) -> Result<()> {
     }
     println!("Your worker stopped: {}", settings.worker_id);
     Ok(())
-}
-
-fn ready_agents(settings: &Settings) -> Vec<agents::Agent> {
-    agents::Agent::ALL
-        .into_iter()
-        .filter(|agent| agent.is_ready(settings))
-        .collect()
 }
 
 async fn check_host(settings: &Settings) -> Result<()> {

@@ -1227,6 +1227,33 @@ async fn claude_code_finds_a_keychain_that_keeps_nothing() {
 }
 
 #[tokio::test]
+async fn a_new_model_or_sign_in_is_noticed() {
+    let mut host = Host::new(ANSWER).await;
+    host.settings.model.model = None;
+    let pi_home = host.settings.places.pi_home.clone();
+    let save = |name: &str, text: &str| fs::write(pi_home.join(name), text).unwrap();
+    save("auth.json", "{}");
+    save("settings.json", r#"{"defaultModel":"gpt-6.3-astra"}"#);
+    let mut before = models::Ready::now(&host.settings);
+    assert_eq!(before, models::Ready::now(&host.settings));
+
+    let mut changed = || {
+        let now = models::Ready::now(&host.settings);
+        std::mem::replace(&mut before, now) != before
+    };
+    save("settings.json", r#"{"defaultModel":"auto"}"#);
+    assert!(changed());
+    save("auth.json", r#"{"openai-chatgpt":{"type":"oauth"}}"#);
+    assert!(changed());
+    // Renewing a sign-in changes nothing that the owner can choose.
+    save(
+        "auth.json",
+        r#"{"openai-chatgpt":{"type":"oauth","access":"new"}}"#,
+    );
+    assert!(!changed());
+}
+
+#[tokio::test]
 async fn the_agents_it_is_signed_in_to_are_offered_after_pi() {
     let host = Host::new(ANSWER).await;
     for known in KNOWN {
