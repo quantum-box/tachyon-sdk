@@ -1077,6 +1077,12 @@ fn git() -> Command {
         "submodule.recurse=false",
         "-c",
         "diff.ignoreSubmodules=all",
+        // Left behind by a fetch, it would replace the cache's files while
+        // the cache is copied. Older Git reads only the second.
+        "-c",
+        "maintenance.autoDetach=false",
+        "-c",
+        "gc.autoDetach=false",
     ]);
     command
 }
