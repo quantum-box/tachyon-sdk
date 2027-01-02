@@ -1194,6 +1194,26 @@ async fn a_link_a_job_left_does_not_lead_the_worker_out_of_the_agents_home() {
 }
 
 #[tokio::test]
+async fn claude_code_finds_a_keychain_that_keeps_nothing() {
+    let host = Host::new("exit 1").await;
+    let known = &KNOWN[1];
+    known.sign_in(&host);
+    let out = host.root.path().join("keychain");
+    known.install(
+        &host,
+        &format!(
+            "for how in find-generic-password delete-generic-password -i; do
+               code=0; security $how < /dev/null || code=$?; echo $code >> {}
+             done\n{}",
+            out.display(),
+            known.answer
+        ),
+    );
+    host.work(&known.job(job())).await.unwrap();
+    assert_eq!(fs::read_to_string(out).unwrap(), "44\n44\n1\n");
+}
+
+#[tokio::test]
 async fn the_agents_it_is_signed_in_to_are_offered_after_pi() {
     let host = Host::new(ANSWER).await;
     for known in KNOWN {

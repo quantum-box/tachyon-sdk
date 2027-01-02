@@ -111,7 +111,13 @@ impl Agent {
     }
 
     /// Its own home, and nothing that would have it act as someone else.
-    pub(super) fn prepare(self, home: &Path, command: &mut Command) {
+    /// `temporary` stays while it runs.
+    pub(super) fn prepare(
+        self,
+        home: &Path,
+        temporary: &Path,
+        command: &mut Command,
+    ) -> Result<()> {
         for (key, _) in env::vars_os() {
             let key = key.to_string_lossy();
             if FOREIGN.iter().any(|prefix| key.starts_with(prefix)) {
@@ -132,6 +138,10 @@ impl Agent {
             // It knows no other way to be given one. See `link_home`.
             Self::Antigravity => command.env("HOME", home),
         };
+        if self == Self::Claude {
+            command.env("PATH", without_keychain_tool(temporary)?);
+        }
+        Ok(())
     }
 
     /// The agent in the sandbox, with its home as its folder. A job may have
@@ -156,7 +166,7 @@ impl Agent {
             std::iter::once(self.program(settings).as_os_str())
                 .chain(arguments.iter().map(std::ffi::OsStr::new)),
         )?;
-        self.prepare(&home, &mut command);
+        self.prepare(&home, temporary, &mut command)?;
         Ok(command)
     }
 
@@ -474,7 +484,8 @@ async fn sign_in_at(agent: Agent, home: &Path) -> Result<()> {
     } else {
         Command::new(program)
     };
-    agent.prepare(home, &mut command);
+    let temporary = temporary_folder()?;
+    agent.prepare(home, temporary.path(), &mut command)?;
     let status = command
         .args(arguments)
         .current_dir(home)
@@ -508,6 +519,25 @@ pub(super) fn take_sign_in(agent: Agent, from: &Path, home: &Path) -> Result<()>
         }
     }
     Ok(())
+}
+
+/// A `PATH` on which `security` finds and takes nothing. Claude Code keeps its
+/// sign-in in its home when the keychain refuses it, but takes a tool that
+/// does not start at all for a passing failure, and then saves nothing.
+fn without_keychain_tool(temporary: &Path) -> Result<std::ffi::OsString> {
+    let folder = temporary.join("no-keychain");
+    fs::create_dir_all(&folder)?;
+    let tool = folder.join("security");
+    // 44 is its answer for an item that does not exist.
+    fs::write(
+        &tool,
+        "#!/bin/sh\ncase \"$1\" in find-*|delete-*) exit 44;; esac\nexit 1\n",
+    )?;
+    fs::set_permissions(&tool, private_folder())?;
+    let path = env::var_os("PATH").unwrap_or_default();
+    Ok(env::join_paths(
+        std::iter::once(folder).chain(env::split_paths(&path)),
+    )?)
 }
 
 /// Short, because sockets are made there and their paths are limited.

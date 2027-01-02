@@ -418,7 +418,7 @@ pub(super) async fn run(
         std::iter::once(program.to_string_lossy().into_owned()).chain(arguments),
     )?;
     if let Runner::Agent(agent, _) = runner {
-        agent.prepare(&own, &mut command);
+        agent.prepare(&own, temporary.path(), &mut command)?;
     }
     if let Some(key) = key {
         // Not an argument: every program on the machine can list those.
