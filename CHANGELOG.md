@@ -11,6 +11,9 @@
 - `tachyon worker own run` works in a container that hides part of `/proc`, as
   Kubernetes does. A job there sees the names and arguments of the worker's
   other processes, but not their environment, memory or files.
+- Jobs of `tachyon worker own` can run on Codex, Claude Code or Antigravity.
+  `tachyon worker own sign-in codex|claude|antigravity` signs in to one for
+  jobs, apart from the sign-in you use yourself.
 
 ### Fixed
 

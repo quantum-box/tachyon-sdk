@@ -110,7 +110,7 @@ async fn balance(
     }))
 }
 
-fn installed(program: &Path) -> bool {
+pub(super) fn installed(program: &Path) -> bool {
     if program.components().count() > 1 {
         return program.is_file();
     }
@@ -172,14 +172,22 @@ async fn call(
 }
 
 /// Asks `codex app-server`, the interface Codex gives to other programs.
+/// `for_jobs` asks the one that jobs use, not the owner's own.
 pub(super) async fn ask_codex(
     settings: &Settings,
+    for_jobs: bool,
     method: &str,
     params: Option<Value>,
 ) -> Result<Value> {
-    let mut server = Command::new(&settings.codex)
-        .arg("app-server")
-        .current_dir(&settings.places.home)
+    let temporary = agents::temporary_folder()?;
+    let mut server = if for_jobs {
+        agents::Agent::Codex.command(settings, temporary.path(), &["app-server"])?
+    } else {
+        let mut server = Command::new(&settings.codex);
+        server.arg("app-server").current_dir(&settings.places.home);
+        server
+    };
+    let mut server = server
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -209,7 +217,7 @@ pub(super) async fn ask_codex(
 }
 
 async fn chatgpt(settings: &Settings) -> Result<Vec<Limit>> {
-    let mut answer = ask_codex(settings, "account/rateLimits/read", None).await?;
+    let mut answer = ask_codex(settings, false, "account/rateLimits/read", None).await?;
     let limits: RateLimits = serde_json::from_value(answer["rateLimits"].take())
         .context("codex answered in an unknown form")?;
     [limits.primary, limits.secondary]

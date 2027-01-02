@@ -27,6 +27,7 @@ fn machine(codex: Option<&str>, agy: Option<&str>) -> (tempfile::TempDir, Arc<Se
         places: sandbox::Places {
             cargo_home: home.join(".cargo"),
             pi_home: home.join(".pi-rs"),
+            uses_pi: true,
             private: vec![],
             extra: vec![],
             home,
@@ -37,6 +38,7 @@ fn machine(codex: Option<&str>, agy: Option<&str>) -> (tempfile::TempDir, Arc<Se
         pi: "pi".into(),
         gh: "gh".into(),
         codex: tool("codex", codex),
+        claude: "claude".into(),
         agy: tool("agy", agy),
     };
     (root, Arc::new(settings))

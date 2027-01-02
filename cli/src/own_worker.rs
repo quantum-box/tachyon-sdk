@@ -3,11 +3,12 @@
 //! Unlike `tachyon worker run`, the worker belongs to the signed-in person.
 //! Tachyon Cloud hands it only the jobs that person created for it, on a
 //! screen or through their Bot. Each job gets a fresh clone of the
-//! repository's default branch, pi edits it, and the worker commits the
+//! repository's default branch, an agent edits it (pi, or Codex, Claude Code or
+//! Antigravity when the job names one of their models), and the worker commits the
 //! result, pushes a new branch and opens a draft pull request. A follow-up
 //! continues the same conversation, clone, branch and pull request.
 //!
-//! [`sandbox`] is the boundary around pi. Everything pi leaves behind is
+//! [`sandbox`] is the boundary around the agent. Everything it leaves behind is
 //! untrusted: the worker never runs git with the clone's own `.git`, and
 //! takes only file contents from it.
 
@@ -32,6 +33,7 @@ use crate::auth;
 use crate::client::{http_error_status, ApiClient};
 use crate::worker_cli::{default_worker_id, hostname, system_info};
 
+mod agents;
 mod models;
 mod sandbox;
 mod sign_in;
@@ -59,6 +61,8 @@ enum OwnCommand {
     Uninstall,
     /// Give this machine a job
     Ask(AskArgs),
+    /// Let jobs use your Codex, Claude Code or Antigravity
+    SignIn(agents::SignInArgs),
 }
 
 #[derive(Args, Clone)]
@@ -131,6 +135,18 @@ fn own_worker_id(requested: Option<&str>) -> String {
         .unwrap_or_else(|| default_worker_id().replacen("worker-", "own-", 1))
 }
 
+/// The folder of a worker, which its ID names.
+fn worker_root(worker_id: &str) -> Result<PathBuf> {
+    if !worker_id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        bail!("worker id may contain only letters, digits, '-' and '_'");
+    }
+    let home = dirs::home_dir().ok_or_else(|| anyhow!("home directory is not known"))?;
+    Ok(home.join(".tachyon").join("own-worker").join(worker_id))
+}
+
 pub async fn run(
     args: &OwnArgs,
     config: &Configuration,
@@ -139,6 +155,7 @@ pub async fn run(
 ) -> Result<()> {
     match &args.command {
         OwnCommand::Uninstall => return uninstall().await,
+        OwnCommand::SignIn(args) => return agents::sign_in(args).await,
         _ if tenant_id.is_empty() => {
             bail!("operator id is not configured. Run `tachyon login` or pass --tenant-id")
         }
@@ -151,7 +168,7 @@ pub async fn run(
             serve(Arc::new(settings), Arc::new(cloud)).await
         }
         OwnCommand::Install(args) => install(args, tenant_id, profile).await,
-        OwnCommand::Uninstall => unreachable!("handled above"),
+        OwnCommand::Uninstall | OwnCommand::SignIn(_) => unreachable!("handled above"),
         OwnCommand::Ask(args) => ask(args, config, tenant_id).await,
     }
 }
@@ -197,6 +214,7 @@ struct Settings {
     pi: PathBuf,
     gh: PathBuf,
     codex: PathBuf,
+    claude: PathBuf,
     /// The Antigravity CLI.
     agy: PathBuf,
 }
@@ -205,12 +223,6 @@ impl Settings {
     fn from_args(args: &RunArgs) -> Result<Self> {
         let home = dirs::home_dir().ok_or_else(|| anyhow!("home directory is not known"))?;
         let worker_id = own_worker_id(args.worker_id.as_deref());
-        if !worker_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-        {
-            bail!("worker id may contain only letters, digits, '-' and '_'");
-        }
         let folder = |names: &[&str], default: &str| {
             names
                 .iter()
@@ -218,7 +230,7 @@ impl Settings {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(default))
         };
-        let root = home.join(".tachyon").join("own-worker").join(&worker_id);
+        let root = worker_root(&worker_id)?;
         let pi_home = if cfg!(target_os = "macos") {
             folder(&["PI_RS_HOME", "PI_CODING_AGENT_DIR"], ".pi-rs")
         } else {
@@ -252,6 +264,7 @@ impl Settings {
             places: sandbox::Places {
                 cargo_home: folder(&["CARGO_HOME"], ".cargo"),
                 pi_home,
+                uses_pi: true,
                 private,
                 extra: writable,
                 home,
@@ -262,6 +275,7 @@ impl Settings {
             pi: "pi".into(),
             gh: "gh".into(),
             codex: "codex".into(),
+            claude: "claude".into(),
             agy: "agy".into(),
         })
     }
@@ -283,6 +297,8 @@ struct Shared {
     fetching: Mutex<()>,
     /// Workspaces a job works in now.
     busy: std::sync::Mutex<HashSet<String>>,
+    /// How many jobs run each agent now.
+    agents: std::sync::Mutex<HashMap<agents::Agent, usize>>,
 }
 
 struct Busy<'a>(&'a Shared, String);
@@ -293,6 +309,29 @@ impl Shared {
             bail!("Another job is still working on this; ask again when it ends");
         }
         Ok(Busy(self, workspace.to_string()))
+    }
+}
+
+struct UsesAgent<'a>(&'a Shared, agents::Agent);
+
+impl Shared {
+    /// The first job of an agent finds its home cleaned.
+    fn start_agent(&self, settings: &Settings, agent: agents::Agent) -> Result<UsesAgent<'_>> {
+        let mut running = self.agents.lock().unwrap();
+        let count = running.entry(agent).or_default();
+        if *count == 0 {
+            agent.clean(settings)?;
+        }
+        *count += 1;
+        Ok(UsesAgent(self, agent))
+    }
+}
+
+impl Drop for UsesAgent<'_> {
+    fn drop(&mut self) {
+        if let Some(count) = self.0.agents.lock().unwrap().get_mut(&self.1) {
+            *count -= 1;
+        }
     }
 }
 
@@ -548,6 +587,7 @@ fn is_final(status: reqwest::StatusCode) -> bool {
 
 async fn serve(settings: Arc<Settings>, cloud: Arc<Cloud>) -> Result<()> {
     check_host(&settings).await?;
+    let mut ready = ready_agents(&settings);
     cloud.register(&settings).await?;
     println!("Your worker is ready: {}", settings.worker_id);
     println!("repositories: {}", settings.repositories.join(", "));
@@ -572,6 +612,14 @@ async fn serve(settings: Arc<Settings>, cloud: Arc<Cloud>) -> Result<()> {
                 match cloud.heartbeat(running.len(), subscriptions.latest()).await {
                     Ok(wanted) => subscriptions.follow(wanted, &settings),
                     Err(error) => eprintln!("Heartbeat failed: {error:#}"),
+                }
+                // The owner signed in to one, or removed it.
+                let now = ready_agents(&settings);
+                if now != ready {
+                    match cloud.register(&settings).await {
+                        Ok(()) => ready = now,
+                        Err(error) => eprintln!("Could not tell what changed: {error:#}"),
+                    }
                 }
             }
             _ = sweep.tick() => forget_old_work(&settings, &shared),
@@ -605,6 +653,13 @@ async fn serve(settings: Arc<Settings>, cloud: Arc<Cloud>) -> Result<()> {
     }
     println!("Your worker stopped: {}", settings.worker_id);
     Ok(())
+}
+
+fn ready_agents(settings: &Settings) -> Vec<agents::Agent> {
+    agents::Agent::ALL
+        .into_iter()
+        .filter(|agent| agent.is_ready(settings))
+        .collect()
 }
 
 async fn check_host(settings: &Settings) -> Result<()> {
@@ -801,7 +856,7 @@ async fn work(settings: &Settings, shared: &Shared, job: &Job) -> Result<Done> {
     let dir = settings.job_dir(&job.coding_job_id);
     fs::create_dir_all(&dir)?;
     let repository = admit(settings, job)?;
-    let model = models::for_job(settings, job)?;
+    let runner = models::for_job(settings, job)?;
     let id = workspace_id(job);
     let _busy = shared.enter(id)?;
     fs::write(dir.join("workspace"), id)?;
@@ -823,37 +878,47 @@ async fn work(settings: &Settings, shared: &Shared, job: &Job) -> Result<Done> {
     workspace.save(&published)?;
     fs::create_dir_all(workspace.dir.join("session"))?;
 
-    // Pi may renew the sign-in while it works.
-    let mut secrets = sign_in::secrets(&settings.places.pi_home)?;
-    let key = sign_in::model_key(
-        &settings.places.pi_home,
-        model.provider.as_deref(),
-        &settings.key_programs,
-    )
-    .await?;
+    let _uses_agent = match &runner {
+        models::Runner::Agent(agent, _) => Some(shared.start_agent(settings, *agent)?),
+        models::Runner::Pi(_) => None,
+    };
+    let name = runner.name();
+    // The agent may renew the sign-in while it works.
+    let mut secrets = runner.secrets(settings)?;
+    let key = match &runner {
+        models::Runner::Pi(model) => {
+            sign_in::model_key(
+                &settings.places.pi_home,
+                model.provider.as_deref(),
+                &settings.key_programs,
+            )
+            .await?
+        }
+        models::Runner::Agent(..) => None,
+    };
     secrets.extend(key.clone());
     let turn = turn::run(
         settings,
-        &model,
+        &runner,
         &job.prompt,
         &checkout.work,
         &workspace.session(),
         key.as_deref(),
     )
     .await;
-    secrets.extend(sign_in::secrets(&settings.places.pi_home)?);
+    secrets.extend(runner.secrets(settings)?);
     let mut turn = match turn {
         Err(error) if contains_secret(format!("{error:#}").as_bytes(), &secrets) => {
-            bail!("pi failed")
+            bail!("{name} failed")
         }
         turn => turn?,
     };
     if contains_secret(turn.answer.as_bytes(), &secrets) {
-        bail!("The answer contained pi's sign-in, so nothing was published");
+        bail!("The answer contained {name}'s sign-in, so nothing was published");
     }
     let title = take_title(&mut turn.answer).unwrap_or_else(|| job_title(job));
     if checkout
-        .commit(&title, &job.coding_job_id, &secrets, &settings.author)
+        .commit(&title, &job.coding_job_id, name, &secrets, &settings.author)
         .await?
     {
         let branch = published
@@ -867,7 +932,16 @@ async fn work(settings: &Settings, shared: &Shared, job: &Job) -> Result<Done> {
     }
     if let (Some(branch), None) = (&published.branch, &published.pr_url) {
         published.pr_url = Some(
-            open_pull_request(settings, &checkout, branch, &title, job, &turn.answer, &dir).await?,
+            open_pull_request(
+                settings,
+                &checkout,
+                branch,
+                &title,
+                job,
+                (name, &turn.answer),
+                &dir,
+            )
+            .await?,
         );
         workspace.save(&published)?;
     }
@@ -1120,6 +1194,7 @@ impl Checkout {
         &self,
         title: &str,
         job_id: &str,
+        agent: &str,
         secrets: &[String],
         (name, email): &(String, String),
     ) -> Result<bool> {
@@ -1165,7 +1240,7 @@ impl Checkout {
             if contains_secret(path.as_bytes(), secrets)
                 || contains_secret(&self.staged(path).await?, secrets)
             {
-                bail!("{path} contained pi's sign-in, so nothing was published ({id})");
+                bail!("{path} contained {agent}'s sign-in, so nothing was published ({id})");
             }
         }
         if !any {
@@ -1218,7 +1293,7 @@ async fn open_pull_request(
     branch: &str,
     title: &str,
     job: &Job,
-    answer: &str,
+    (agent, answer): (&str, &str),
     dir: &Path,
 ) -> Result<String> {
     // A mention in the model's text must not notify anyone.
@@ -1227,7 +1302,7 @@ async fn open_pull_request(
     fs::write(
         &body,
         format!(
-            "{answer}\n\n---\nWritten by pi on the requester's own machine \
+            "{answer}\n\n---\nWritten by {agent} on the requester's own machine \
              (Coding Job `{}`). Review it before merging.\n",
             job.coding_job_id
         ),

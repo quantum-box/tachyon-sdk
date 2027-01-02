@@ -54,6 +54,23 @@ PI_RS_HOME=~/.tachyon/own-worker/<worker-id>/pi pi auth login openai-chatgpt
 Besides the sign-in, only `settings.json` and `models.json` stay in that
 folder: the worker clears the rest before each job.
 
+A job can also run on Codex, Claude Code or Antigravity instead of pi. The
+worker starts the official command line tool, in the same sandbox, and each has
+a home of the worker's own, apart from the one you use yourself. Sign in to
+those you want once, in the browser, with the same `--worker-id`:
+
+```sh
+tachyon worker own sign-in codex
+tachyon worker own sign-in claude
+tachyon worker own sign-in antigravity
+```
+
+A running worker notices within a minute. Only jobs that name a model of theirs
+use them, and a job never moves to another agent or plan when one is used up.
+What the agent would read from your own settings, such as hooks, plugins and
+MCP servers, is not there. To withdraw one, delete its folder below
+`~/.tachyon/own-worker/<worker-id>/agents`.
+
 A container that hides part of `/proc`, such as a Kubernetes Pod, works too. A
 job there can read the names and arguments of the other processes in it, but not
 their environment, memory or files.
@@ -88,7 +105,8 @@ For each job the worker:
    provider and model you set it to; `--provider` and `--model` choose others.
    A job can name a model of the ChatGPT plan pi is signed in to, and then
    runs on that one or fails: another model never takes its place. The worker
-   tells Tachyon Cloud the names of these models when it starts.
+   tells Tachyon Cloud the names of these models when it starts. A job that
+   names a model of Codex, Claude Code or Antigravity runs on that agent.
 3. Commits what changed, pushes `tachyon/<job id>`, and opens a draft pull
    request with your `gh` sign-in. It never pushes another branch or merges.
 
@@ -105,9 +123,10 @@ What a job can do on your Mac:
   Tachyon, keychain files or browser data, and it cannot start `security`,
   `open`, `osascript` or `launchctl`. It reaches no local socket, so neither
   Docker nor an SSH agent works in it.
-- It can read other files, use the network, and use pi's sign-in. The worker
-  refuses to publish a change, answer or error that contains that sign-in, but
-  it cannot watch what a job sends. List only repositories you trust.
+- It can read other files, use the network, and use the sign-in of the agent it
+  runs on, but not that of another. The worker refuses to publish a change,
+  answer or error that contains that sign-in, but it cannot watch what a job
+  sends. List only repositories you trust.
 - Your pi extensions and MCP servers are not loaded.
 - A job can change pi's `auth.json`. If you have a program print a key there
   (`"key": "!command"`), restart the worker after you change that program: it

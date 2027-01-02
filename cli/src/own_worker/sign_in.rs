@@ -85,6 +85,39 @@ pub(super) async fn model_key(
     Ok(Some(key))
 }
 
+/// The tokens and keys in an agent's file of its sign-in. Other fields name
+/// scopes and plans, which are no secrets.
+pub(super) fn tokens(path: &Path) -> Result<Vec<String>> {
+    fn collect(value: &Value, secret: bool, into: &mut Vec<String>) {
+        match value {
+            Value::String(text) if secret && text.len() >= SECRET_MIN_LEN => {
+                into.push(text.clone())
+            }
+            Value::Object(fields) => {
+                for (key, item) in fields {
+                    let key = key.to_lowercase();
+                    let named = key.contains("token") || key.contains("key");
+                    collect(item, named, into);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| collect(item, secret, into)),
+            _ => {}
+        }
+    }
+    let content = std::fs::read_to_string(path)?;
+    let Ok(saved) = serde_json::from_str(&content) else {
+        // Then the file is the token.
+        let token = content.trim().to_string();
+        return Ok(Some(token)
+            .filter(|token| token.len() >= SECRET_MIN_LEN)
+            .into_iter()
+            .collect());
+    };
+    let mut found = Vec::new();
+    collect(&saved, false, &mut found);
+    Ok(found)
+}
+
 /// The tokens and keys pi signs in with.
 pub(super) fn secrets(pi_home: &Path) -> Result<Vec<String>> {
     fn collect(value: &Value, secret: bool, into: &mut Vec<String>) {
