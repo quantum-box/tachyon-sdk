@@ -1287,3 +1287,20 @@ async fn the_agents_it_is_signed_in_to_are_offered_after_pi() {
         ]
     );
 }
+
+#[tokio::test]
+async fn a_long_wait_for_the_next_job_ends_although_heartbeats_go_on() {
+    let claim = NextClaim::after(Duration::from_millis(200));
+    let mut heartbeat = tokio::time::interval(Duration::from_millis(20));
+    let asked = async {
+        loop {
+            tokio::select! {
+                _ = heartbeat.tick() => {}
+                _ = claim.due() => break,
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), asked)
+        .await
+        .expect("the worker asks for a job again");
+}

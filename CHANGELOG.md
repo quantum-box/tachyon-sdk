@@ -17,6 +17,9 @@
 
 ### Fixed
 
+- `tachyon worker own run` takes jobs again a minute after one request for a job
+  failed. It went on telling the cloud that it runs but never asked for another
+  job until it was started again.
 - `tachyon worker own run` tells your Bot within a minute when pi is set to
   another model, or signed in to ChatGPT. It did so only when it started.
 - `scripts/install.sh` installs the statically linked build where the normal one
