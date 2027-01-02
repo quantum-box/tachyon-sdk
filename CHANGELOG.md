@@ -17,6 +17,8 @@
 
 ### Fixed
 
+- `tachyon worker own run` tells your Bot within a minute when pi is set to
+  another model, or signed in to ChatGPT. It did so only when it started.
 - `scripts/install.sh` installs the statically linked build where the normal one
   cannot start, such as on Debian 12 and Ubuntu 22.04, whose glibc is older.
 - A job of `tachyon worker own` can renew pi's ChatGPT sign-in. The sandbox

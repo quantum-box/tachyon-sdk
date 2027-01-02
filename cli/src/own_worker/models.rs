@@ -122,6 +122,28 @@ fn own_model(settings: &Settings) -> Option<String> {
     own.or_else(|| sign_in::default_model(&settings.places.pi_home))
 }
 
+/// What the choices of the owner follow from. It is read often, so it starts no
+/// program.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Ready {
+    chatgpt: bool,
+    own_model: Option<String>,
+    agents: Vec<agents::Agent>,
+}
+
+impl Ready {
+    pub(super) fn now(settings: &Settings) -> Self {
+        Self {
+            chatgpt: sign_in::has(&settings.places.pi_home, CHATGPT_PROVIDER),
+            own_model: own_model(settings),
+            agents: agents::Agent::ALL
+                .into_iter()
+                .filter(|agent| agent.is_ready(settings))
+                .collect(),
+        }
+    }
+}
+
 /// What the owner can choose from, the one to use by default first.
 pub(super) async fn offered(settings: &Settings) -> Vec<Choice> {
     let pi_home = &settings.places.pi_home;
