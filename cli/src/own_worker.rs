@@ -585,6 +585,21 @@ fn is_final(status: reqwest::StatusCode) -> bool {
         )
 }
 
+/// When to ask for a job next. A point in time and not a wait: the loop
+/// starts its waits over at every heartbeat, so a wait longer than the time
+/// between two heartbeats would never end.
+struct NextClaim(tokio::time::Instant);
+
+impl NextClaim {
+    fn after(wait: Duration) -> Self {
+        Self(tokio::time::Instant::now() + wait)
+    }
+
+    async fn due(&self) {
+        tokio::time::sleep_until(self.0).await;
+    }
+}
+
 async fn serve(settings: Arc<Settings>, cloud: Arc<Cloud>) -> Result<()> {
     check_host(&settings).await?;
     let mut ready = models::Ready::now(&settings);
@@ -599,7 +614,7 @@ async fn serve(settings: Arc<Settings>, cloud: Arc<Cloud>) -> Result<()> {
     let mut shutdown = Box::pin(crate::worker_cli::shutdown_signal());
     let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
     let mut sweep = tokio::time::interval(Duration::from_secs(60 * 60));
-    let mut poll = Duration::from_secs(3);
+    let mut claim = NextClaim::after(Duration::from_secs(3));
     loop {
         tokio::select! {
             _ = &mut shutdown => break,
@@ -623,10 +638,10 @@ async fn serve(settings: Arc<Settings>, cloud: Arc<Cloud>) -> Result<()> {
                 }
             }
             _ = sweep.tick() => forget_old_work(&settings, &shared),
-            _ = tokio::time::sleep(poll), if running.len() < settings.parallel => {
+            _ = claim.due(), if running.len() < settings.parallel => {
                 match cloud.claim().await {
                     Ok(Some(job)) => {
-                        poll = Duration::from_secs(1);
+                        claim = NextClaim::after(Duration::from_secs(1));
                         println!("Started Coding Job {}", job.coding_job_id);
                         running.spawn(handle(
                             settings.clone(),
@@ -635,10 +650,10 @@ async fn serve(settings: Arc<Settings>, cloud: Arc<Cloud>) -> Result<()> {
                             job,
                         ));
                     }
-                    Ok(None) => poll = Duration::from_secs(3),
+                    Ok(None) => claim = NextClaim::after(Duration::from_secs(3)),
                     Err(error) => {
                         eprintln!("Could not ask for a job: {error:#}");
-                        poll = Duration::from_secs(60);
+                        claim = NextClaim::after(Duration::from_secs(60));
                     }
                 }
             }
