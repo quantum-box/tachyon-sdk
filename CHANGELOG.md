@@ -28,6 +28,8 @@
   `auth.json` as the source of a key.
 - `mise run` works in a job of `tachyon worker own`. Mise could not record the
   clone's settings, so a repository's own checks did not start.
+- A job of `tachyon worker own` no longer fails with `failed to copy the
+  repository` while Git tidies the worker's copy of it in the background.
 
 ## tachyon-cli-v0.6.119
 
