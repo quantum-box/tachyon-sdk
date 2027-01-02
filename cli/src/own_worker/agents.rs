@@ -148,8 +148,12 @@ impl Agent {
             // It knows no other way to be given one. See `link_home`.
             Self::Antigravity => command.env("HOME", home),
         };
-        if self == Self::Claude {
-            command.env("PATH", without_keychain_tool(temporary)?);
+        match self {
+            Self::Codex => {}
+            Self::Claude => {
+                command.env("PATH", without_keychain_tool(temporary)?);
+            }
+            Self::Antigravity => mark_sign_in(&self.sign_in_files(home), home)?,
         }
         Ok(())
     }
@@ -393,6 +397,24 @@ fn link_home(owner: &Path, home: &Path) -> Result<()> {
             .with_context(|| format!("failed to link {}", name.to_string_lossy()))?;
     }
     Ok(())
+}
+
+/// Antigravity looks for a sign-in of the newer kind only where this empty
+/// file says that there is one.
+fn mark_sign_in(files: &[PathBuf], home: &Path) -> Result<()> {
+    let newer = |path: &PathBuf| {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        name.starts_with("antigravity-oauth-token-unified")
+    };
+    let folder = home.join(".gemini");
+    // No link that a job may have put there is followed.
+    if !files.iter().any(newer) || !fs::symlink_metadata(&folder)?.is_dir() {
+        return Ok(());
+    }
+    match fs::File::create_new(folder.join("antigravity-unified-session")) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => Err(error.into()),
+        _ => Ok(()),
+    }
 }
 
 const CODEX_FILE_SIGN_IN: &str = "cli_auth_credentials_store=\"file\"";

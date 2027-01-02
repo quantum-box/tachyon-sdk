@@ -1040,7 +1040,13 @@ async fn another_agent_does_a_job_and_continues_it() {
     for known in KNOWN {
         let host = Host::new("exit 1").await;
         known.sign_in(&host);
-        known.install(&host, &format!("echo x >> NEW.md\n{}", known.answer));
+        // Without this file Antigravity does not see its sign-in.
+        let marked = match known.agent {
+            agents::Agent::Antigravity => "[ -e ~/.gemini/antigravity-unified-session ] || exit 1",
+            _ => "",
+        };
+        let body = format!("{marked}\necho x >> NEW.md\n{}", known.answer);
+        known.install(&host, &body);
         let done = host.work(&known.job(job())).await.unwrap();
 
         let name = known.agent.name();
